@@ -8,9 +8,12 @@ for /f "delims=" %%P in ('py -3 -c "import sys; print(sys.executable)"') do set 
 if not exist "%HEXHELPER_PYTHON%" exit /b 1
 for %%P in ("%HEXHELPER_PYTHON%") do set "PYDIR=%%~dpP"
 set "PATH=%PYDIR%;%PYDIR%Scripts;%SystemRoot%\System32;%SystemRoot%;%SystemRoot%\System32\WindowsPowerShell\v1.0"
+set "CONDA_DLL_ARGS="
+if exist "%PYDIR%Library\bin" set CONDA_DLL_ARGS=--add-binary "%PYDIR%Library\bin\*.dll;."
+if exist "%PYDIR%Library\bin" set "PATH=%PYDIR%Library\bin;%PATH%"
 set "PYTHONPATH="
 set "PYTHONHOME="
 "%HEXHELPER_PYTHON%" tools\make_icon.py || exit /b 1
 if not defined HEXHELPER_DIST set "HEXHELPER_DIST=dist"
-"%HEXHELPER_PYTHON%" -m PyInstaller --noconfirm --clean --onefile --noconsole --uac-admin --distpath "%HEXHELPER_DIST%" --add-data "assets/tessdata;assets/tessdata" --additional-hooks-dir tools/hooks --copy-metadata tesserocr --name HexHelper --icon assets\icon.ico --exclude-module tkinter --exclude-module unittest --exclude-module PySide6.QtNetwork --exclude-module PySide6.QtQml --exclude-module PySide6.QtQuick --exclude-module PySide6.QtPdf main.py
+"%HEXHELPER_PYTHON%" -m PyInstaller --noconfirm --clean --onefile --noconsole --uac-admin --distpath "%HEXHELPER_DIST%" --add-data "assets/tessdata;assets/tessdata" --additional-hooks-dir tools/hooks --copy-metadata tesserocr --name HexHelper --icon assets\icon.ico --exclude-module tkinter --exclude-module unittest --exclude-module PySide6.QtNetwork --exclude-module PySide6.QtQml --exclude-module PySide6.QtQuick --exclude-module PySide6.QtPdf %CONDA_DLL_ARGS% main.py
 exit /b %errorlevel%
