@@ -95,6 +95,9 @@ class Helper(QObject):
         self.stop = threading.Event()
         self.pool = ThreadPoolExecutor(3)
         self._fetching = set()
+        self._offer_click = None
+        self._offer_observed = None
+        self._live_misses = 0
         self._preview_generation = 0
         self._preview_visible = False
         self._load_lock = threading.Lock()
@@ -697,12 +700,17 @@ class Helper(QObject):
                 pend_n = pend_n + 1 if key == pend_key else 1
                 pend_key = key
                 if (pend_n >= 2 or len(hits) >= max(3, len(cur or ()))) and key != cur:
-                    if cur and not set(key) & set(cur):
+                    action = getattr(self, "_offer_click", None)
+                    reroll = bool(action and action["zone"] == "reroll" and action["key"] == frozenset(cur or ())
+                                  and 0 <= now - action["at"] < 20)
+                    if cur and not set(key) & set(cur) and not reroll:
                         # 直接换成了完全不同的一组（连续升级时选完一组马上弹下一组）：先按“上一组已选择”结算，再显示新的
                         self.bus.offer.emit(None)
                     cur = key
                     self.bus.layout.emit("offer", layout.cards_extent(hits), False)   # 实测卡片左右边缘，面板据此避让
                     self.bus.offer.emit(hits)
+                if key == cur:
+                    self._offer_observed = (frozenset(key), t_scan)
                 if key == cur and not self.settings["overlay_safe"]:
                     ref = vision.grab(vision.crop_rect(rect, band), 64, 12)[:, :, :3].astype(np.int16)
                     ref_t = time.time()
@@ -757,8 +765,12 @@ class Helper(QObject):
             self._preview_visible = False
         self.phase = phase
         if phase == "ChampSelect":
+            self._new_game_pending = True
             self.cs.dismissed = False
             self.chosen.clear()
+            self._offer_click = None
+            self.last_card_click = None
+            self.last_click = None
             if self.args.demo:
                 self.demo_t0 = None
         else:
@@ -806,6 +818,12 @@ class Helper(QObject):
         self.pool.submit(self._guard(read_cfg))
 
     def on_live(self, snap):
+        if snap is None:
+            self._live_misses = getattr(self, "_live_misses", 0) + 1
+            if self.live is not None and self._live_misses < 3:
+                return  # 一次 API 超时不代表对局结束，不清空当前强化界面
+        else:
+            self._live_misses = 0
         was = self.live
         if snap and snap.get("mode") in NON_ARAM_MODES and not self.settings["any_mode"]:
             self.bus.status.emit("game", "当前对局不是大乱斗（%s），面板不显示" % snap["mode"], None)
@@ -826,10 +844,14 @@ class Helper(QObject):
             if was is not None:
                 self.refresh()
             return
-        if was is None or snap["time"] < self.prev_time - 5:
+        if self.game_no == 0 or getattr(self, "_new_game_pending", False) or snap["time"] < self.prev_time - 5:
+            self._new_game_pending = False
             self.chosen.clear()
             self.game_no += 1
             self._gone = None
+            self._offer_click = None
+            self.last_card_click = None
+            self.last_click = None
             self.log("检测到新对局")
             self.note_layout()
         self.prev_time = snap["time"]
@@ -873,6 +895,8 @@ class Helper(QObject):
                     self.log("三选一换成了新的一组，刚才其实是选择：补记“%s”" % self.data.augment_name(g[3]))
                     self._gone = None
                 self.offer_t0 = time.time()
+                self._offer_click = None
+                self.last_card_click = None
             if [h["aid"] for h in hits] != [h["aid"] for h in self.offer or []]:   # 新的一组选项（含刷新后）：重新显示
                 self.offer_hidden = False
                 self._offer_gen = getattr(self, "_offer_gen", 0) + 1
@@ -898,11 +922,52 @@ class Helper(QObject):
             self._sig = None
             self.refresh()
 
+    def capture_offer_click(self, rect, click):
+        """按下时绑定卡片 ID，避免 OCR 延迟或后续战场点击改变选择。"""
+        if not self.offer or not rect:
+            return
+        zone = self.click_zone(rect, click)
+        if zone not in ("card", "reroll", "hide"):
+            return
+        pending = getattr(self, "_offer_click", None)
+        if pending and pending["zone"] == "card" and 0 <= click[2] - pending["at"] < 3.5:
+            observed = getattr(self, "_offer_observed", None)
+            still_visible = bool(observed and observed[0] == pending["key"]
+                                 and observed[1] >= pending["at"] + 0.7)
+            if not still_visible:
+                return  # 等待选择动画结束；卡片/旧按钮所在区域的战场点击均不改写选择
+        aid = None
+        if zone == "card":
+            rel = (click[0] - rect[0]) / rect[2]
+            pick = min(self.offer, key=lambda h: abs(h["cx"] - rel))
+            if abs(pick["cx"] - rel) >= 0.2:
+                return
+            aid = pick["aid"]
+            self.last_card_click = click
+        self._offer_click = {"zone": zone, "aid": aid, "at": click[2],
+                             "key": frozenset(h["aid"] for h in self.offer)}
+
     def record_choice(self):
-        """三选一消失：用消失前最后一次鼠标点击的位置判断选了哪一个。"""
-        lc = self.last_click
+        """三选一消失：优先使用按下时绑定的卡片，避免后续点击和 OCR 更新干扰。"""
+        self._maybe = None
         rect = winfx.game_rect() or winfx.screen_rect()
-        if not lc or time.time() - lc[2] > 8:
+        action = getattr(self, "_offer_click", None)
+        if action is not None:
+            if action["at"] < getattr(self, "offer_t0", 0) or not 0 <= time.time() - action["at"] <= 20:
+                self.log("本轮没有有效的选择点击，未记录强化")
+                return
+            if action["zone"] != "card":
+                self.log("最后一次强化操作为%s，未记录选择" % ("刷新" if action["zone"] == "reroll" else "收起"))
+                return
+            aid = action["aid"]
+            if aid not in self.chosen:
+                self.chosen.append(aid)
+                self.log("已记录选择：" + self.data.augment_name(aid))
+                self.toast.say("已记录选择：%s（可用撤销键撤销）" % self.data.augment_name(aid), rect, 3000)
+                return aid
+            return
+        lc = self.last_click
+        if not lc or lc[2] < getattr(self, "offer_t0", 0) or not 0 <= time.time() - lc[2] <= 8:
             self.log("没有捕捉到选择点击，未记录（可手动忽略）")
             return
         zone = self.click_zone(rect, lc)
@@ -1037,8 +1102,7 @@ class Helper(QObject):
             if "_lb" in edge:
                 x, y = winfx.cursor_pos()
                 self.last_click = (x, y, time.time())
-                if self.offer and self.click_zone(winfx.game_rect(), self.last_click) == "card":
-                    self.last_card_click = self.last_click   # 三选一期间最后一次点在卡片上的位置（判断“收起”是否其实是选择）
+                self.capture_offer_click(winfx.game_rect() or winfx.screen_rect(), self.last_click)
                 self.vq.put("click")
 
     def toast_async(self, text, rect):
