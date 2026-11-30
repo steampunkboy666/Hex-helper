@@ -6,11 +6,11 @@ import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-from PySide6.QtCore import QObject, QPoint, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QPoint, QRectF, Qt, QTimer, Signal, QUrl
 from PySide6.QtGui import (QBrush, QColor, QFont, QGuiApplication, QIcon, QLinearGradient, QPainter,
-                           QPainterPath, QPen, QPixmap, QRegion)
+                           QPainterPath, QPen, QPixmap, QRegion, QKeySequence, QDesktopServices)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QMenu,
-                               QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QSystemTrayIcon, QVBoxLayout, QWidget)
+                               QPlainTextEdit, QPushButton, QKeySequenceEdit, QScrollArea, QListWidget, QStackedWidget, QLayout, QButtonGroup, QSpinBox, QSystemTrayIcon, QVBoxLayout, QWidget)
 
 import advisor
 import report
@@ -43,7 +43,8 @@ class DisplayLabel(QLabel):
 
 
 def tier_text(t):
-    return "OP" if str(t) == "0" else "T%s" % t
+    value = str(t)
+    return "OP" if value == "0" else "T" + value if value in ("1", "2", "3", "4", "5") else "暂无评级"
 
 
 def pct(x, nd=1):
@@ -289,7 +290,7 @@ def section_title(ctx, text):
     return w
 
 
-def build_row(ctx, items, info_html, icon=40, name_w=60):
+def build_row(ctx, items, info_html, icon=40, name_w=60, show_prices=True, info_width=None, item_stats=False):
     """一行出装：图标+名称（含状态/价格）+右侧说明。items: [{name,icon,state,left}]"""
     S = ctx.S
     w = QWidget()
@@ -307,12 +308,27 @@ def build_row(ctx, items, info_html, icon=40, name_w=60):
         cl.addWidget(PixLabel(ctx, it.get("icon"), S(icon), S(icon), 6, border, st == "owned", badge), 0, Qt.AlignHCenter)
         nm = lab(esc(it.get("name", "")), S(10), DIM if st == "owned" else TXT, wrap=True, width=S(name_w),
                  align=Qt.AlignHCenter | Qt.AlignTop)
+        if item_stats:
+            nm.setMinimumHeight(S(28))
         cl.addWidget(nm)
-        if st in ("afford", "todo"):
+        if item_stats:
+            rate = lab("%.1f%%" % (it["winRate"] * 100), S(11), GREEN if it["winRate"] >= .5 else RED,
+                       True, align=Qt.AlignHCenter)
+            rate.setObjectName("itemWinRate")
+            games = lab("%s 场" % format(it["games"], ','), S(9), DIM, align=Qt.AlignHCenter)
+            games.setObjectName("itemGames")
+            cl.addWidget(rate)
+            cl.addWidget(games)
+        if show_prices and st in ("afford", "todo"):
             cl.addWidget(lab("可购买" if st == "afford" else "还差 %d" % it.get("gap", it.get("left", 0)), S(10),
                              GREEN if st == "afford" else DIM, st == "afford", align=Qt.AlignHCenter), 0, Qt.AlignHCenter)
-        lay.addWidget(col, 0, Qt.AlignTop)
-    lay.addWidget(lab(info_html, S(11), DIM, wrap=False), 1, Qt.AlignVCenter)
+        lay.addWidget(col, 0 if info_html else 1, Qt.AlignTop)
+    if not info_html:
+        return w
+    info = lab(info_html, S(11), DIM, wrap=info_width is not None,
+               width=S(info_width) if info_width is not None else None)
+    info.setObjectName("buildInfo")
+    lay.addWidget(info, 1, Qt.AlignVCenter)
     return w
 
 
@@ -355,7 +371,7 @@ def freshness(ctx, hid, short=False):
 
 
 class HeroCard(QFrame):
-    def __init__(self, ctx, hid, tag, best, compact):
+    def __init__(self, ctx, hid, tag, best, compact, summary_only=False, details_only=False):
         super().__init__()
         S, d = ctx.S, ctx.data
         hero, summ = d.hero(hid), d.summary(hid)
@@ -365,17 +381,20 @@ class HeroCard(QFrame):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(S(8), S(8), S(8), S(8))
         lay.setSpacing(S(2))
-        lay.addWidget(Banner(ctx, hero, summ, tag, best, d.meta["total"], S(330), S(72)))
-        if summ and summ["winRate"] is not None:
-            games = " &nbsp; %.1f万场" % (summ["games"] / 1e4) if summ.get("games") else ""
-            lay.addWidget(lab("胜率 <b style='color:%s'>%.1f%%</b> &nbsp; 选取率 %s%s" % (
-                GREEN if summ["winRate"] >= 0.5 else RED, summ["winRate"] * 100, pct(summ.get("pickRate"), 2), games),
-                S(12), TXT))
-        elif summ:
-            lay.addWidget(lab("梯队 %s · 排名 %d（当前数据源 op.gg 不提供胜率）" % (tier_text(summ["tier"]), summ["rank"]),
-                              S(12), DIM))
-        else:
-            lay.addWidget(lab("暂无该英雄的统计数据", S(12), DIM))
+        if not details_only:
+            lay.addWidget(Banner(ctx, hero, summ, tag, best, d.meta["total"], S(330), S(72)))
+            if summ and summ["winRate"] is not None:
+                games = " &nbsp; %.1f万场" % (summ["games"] / 1e4) if summ.get("games") else ""
+                lay.addWidget(lab("胜率 <b style='color:%s'>%.1f%%</b> &nbsp; 选取率 %s%s" % (
+                    GREEN if summ["winRate"] >= 0.5 else RED, summ["winRate"] * 100, pct(summ.get("pickRate"), 2), games),
+                    S(12), TXT))
+            elif summ:
+                lay.addWidget(lab("梯队 %s · 排名 %d（当前数据源 op.gg 不提供胜率）" % (tier_text(summ["tier"]), summ["rank"]),
+                                  S(12), DIM))
+            else:
+                lay.addWidget(lab("暂无该英雄的统计数据", S(12), DIM))
+        if summary_only:
+            return
         det = d.detail_cached(hid)
         if not det:
             lay.addWidget(lab("正在获取出装与强化数据…", S(11), DIM))
@@ -408,11 +427,14 @@ class HeroCard(QFrame):
 class HeroRow(QFrame):
     """紧凑的一行：头像、梯队、胜率/排名、除鞋外胜率最高的 3 件装备、各稀有度最强的强化。客户端旁边空间小时使用。"""
 
-    def __init__(self, ctx, hid, tag, best):
+    def __init__(self, ctx, hid, tag, best, summary_only=False, expand_button=None):
         super().__init__()
         S, d = ctx.S, ctx.data
         hero, summ = d.hero(hid), d.summary(hid)
-        self.setFixedWidth(S(320))
+        if summary_only:
+            self.setMinimumWidth(S(300))
+        else:
+            self.setFixedWidth(S(320))
         self.setStyleSheet("HeroRow{background:rgba(14,26,36,255);border:1px solid %s;border-radius:8px;}" %
                            ("#a8863e" if best else "#25404f"))
         lay = QHBoxLayout(self)
@@ -433,6 +455,14 @@ class HeroRow(QFrame):
         col.addWidget(lab("<b>%s</b> <span style='color:%s'>%s%s</span> &nbsp;%s" % (
             esc(hero["title"] if hero else hid), GOLD if best else DIM, TAG_TEXT[tag], " ★" if best else "", stat),
             S(12), TXT))
+        if summary_only:
+            if expand_button is not None:
+                col.itemAt(0).widget().setWordWrap(True)
+                col.itemAt(0).widget().setMaximumWidth(S(175))
+            lay.addLayout(col, 1)
+            if expand_button is not None:
+                lay.addWidget(expand_button)
+            return
         det = d.detail_cached(hid)
         if not det:
             col.addWidget(lab("正在获取数据…", S(10), DIM))
@@ -459,11 +489,14 @@ class ChampSelectWindow(QWidget):
     def __init__(self, ctx):
         super().__init__()
         self.ctx, self.cards, self.collapsed, self.dismissed, self._drag = ctx, [], False, False, None
+        self.details_expanded = False
+        self.expanded_hero = None
         self.report = None   # 由主程序设置：把摆放结果写进日志，方便排查“挡住客户端”之类的问题
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.WindowDoesNotAcceptFocus)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WA_TranslucentBackground)
         outer = QVBoxLayout(self)
+        outer.setSizeConstraint(QLayout.SetFixedSize)
         outer.setContentsMargins(0, 0, 0, 0)
         self.frame = QFrame()
         self.frame.setObjectName("cs")
@@ -482,6 +515,8 @@ class ChampSelectWindow(QWidget):
         hl.addStretch()
         for text, fn in (("收起", self.toggle), ("关闭", self.dismiss)):
             b = QPushButton(display_text(text))
+            if text == "收起":
+                self.collapse_button = b
             b.setCursor(Qt.PointingHandCursor)
             b.setStyleSheet("QPushButton{color:%s;background:rgba(255,255,255,0.06);border:none;border-radius:5px;"
                             "padding:3px 10px;font-family:'%s';font-size:11px;}QPushButton:hover{color:%s;"
@@ -497,86 +532,137 @@ class ChampSelectWindow(QWidget):
         self.lay.addWidget(self.body)
 
     def set_cards(self, cards):
+        old_mine = next((c[0] for c in self.cards if c[1] == "mine"), None)
+        new_mine = next((c[0] for c in cards if c[1] == "mine"), None)
+        if self.details_expanded and self.expanded_hero == old_mine and new_mine:
+            self.expanded_hero = new_mine
+        elif self.expanded_hero not in {c[0] for c in cards}:
+            self.details_expanded = False
+            self.expanded_hero = None
         self.cards = cards
         self.render()
 
+    def toggle_recommendations(self, hid=None):
+        if hid is None:
+            hid = next((c[0] for c in self.cards if c[1] == "mine"), None)
+        self.details_expanded = not (self.details_expanded and self.expanded_hero == hid)
+        self.expanded_hero = hid if self.details_expanded else None
+        self.render()
+
+    def recommendation_button(self, hid):
+        expanded = self.details_expanded and self.expanded_hero == hid
+        button = QPushButton(display_text("收起推荐" if expanded else "展开推荐"))
+        button.setStyleSheet("QPushButton{background:#17303e;color:#e6c068;border:1px solid #34505e;border-radius:6px;padding:6px;}QPushButton:hover{background:#254553;}")
+        button.clicked.connect(lambda checked=False, hero=hid: self.toggle_recommendations(hero))
+        self.recommendation_buttons[hid] = button
+        return button
+
+    def recommendation_scroll(self, card, screen_height):
+        cid, tag, best = card
+        scroll = QScrollArea()
+        scroll.setObjectName("heroRecommendations")
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setWidgetResizable(True)
+        scroll.setFixedHeight(int(min(self.ctx.S(300), screen_height * 0.30)))
+        scroll.setWidget(HeroCard(self.ctx, cid, tag, best, False, details_only=True))
+        self.details_scroll = scroll
+        return scroll
+
     def render(self):
-        """贴着客户端摆放：在客户端左侧、上方、右侧的空白里挑能放得最大的位置，按需缩小、调整列数；
-        客户端占满屏幕没有空白时，才缩小后放在客户端左上角。用户拖动过就保持用户的位置。
-        客户端在哪块显示器上就用哪块的可用区域和显示缩放。"""
+        """Show all recommendation cards or a compact list with one expanded hero."""
         ctx, d = self.ctx, self.ctx.data
         screens = screens_info()
         cl = winfx.client_rect()
         scr = layout.pick_screen(cl, screens) if cl else screens[0]
         self._cl, self._avail = cl, scr["avail"]
         sx, sy, sw, sh = scr["avail"]
-        n = max(1, len(self.cards))
-        ctx.auto = auto_scale(sh) * 0.85 * getattr(self, "_shrink", 1.0)  # 选人窗口整体小一号
-        compact = n > 2
-        # 量出每张卡片的大小，取最大的（数据多的卡片更高，只量第一张会导致超出屏幕）
-        cw, ch = ctx.S(354), ctx.S(300)
-        if self.cards:
-            sizes = []
-            for c in self.cards:
-                probe = HeroCard(ctx, c[0], c[1], c[2], compact)
-                sizes.append(probe.sizeHint())
-                probe.deleteLater()
-            cw, ch = max(z.width() for z in sizes) + 8, max(z.height() for z in sizes) + 8
-        head, pad = 64, 22
-        rw_, rh_ = ctx.S(320) + 8, ctx.S(84) + 8   # 紧凑行的大小
-        gap = 6
+        ctx.auto = auto_scale(sh) * 0.85
         if cl:
-            l, t, w, h = layout.to_logical(cl, scr)
-            regions = [("left", sx, sy, l - sx - gap, sh), ("top", sx, sy, sw, t - sy - gap),
-                       ("right", l + w + gap, sy, sx + sw - (l + w + gap), sh)]
+            l, t, cw, ch = layout.to_logical(cl, scr)
         else:
-            l = t = w = h = None
-            regions = [("left", sx, sy, sw * 0.5, sh)]
-
-        def fit(cw_, ch_, regs):
-            best = None
-            for name, rx, ry, rw, rh in regs:
-                if rw < 150 or rh < 120:
-                    continue
-                for cols in range(1, min(n, 6) + 1):
-                    rows = -(-n // cols)
-                    k = min(1.0, rw / (cols * cw_ + pad), rh / (rows * ch_ + head + pad))
-                    if best is None or k > best[0] + 0.02:
-                        best = (k, cols, name, rx, ry, rw, rh)
-            return best
-
-        # 优先完整卡片（缩小不超过 25%）；放不下就用紧凑行（缩小不超过 25%）；都不行才盖在客户端左上角
-        best, rows_mode = fit(cw, ch, regions), False
-        if best is None or best[0] < 0.75:
-            alt = fit(rw_, rh_, regions)
-            if alt and alt[0] >= 0.75:
-                best, rows_mode = alt, True
-            else:
-                rx, ry = (l + 8, t + 48) if cl else (sx, sy)
-                rw, rh = (w * 0.3, h - 60) if cl else (sw * 0.3, sh)
-                alt = fit(rw_, rh_, [("overlay", rx, ry, rw, rh)])
-                best, rows_mode = (max(alt[0], 0.7),) + alt[1:] if alt else (0.8, 1, "overlay", rx, ry, rw, rh), True
-        k, cols, place, rx, ry, rw, rh = best
-        ctx.auto *= k
+            l, t, cw, ch = sx + sw / 2, sy, 0, sh
+        width = ctx.S(346) + 22
+        if l - sx >= width + 6:
+            place, rx, ry, rw, rh = "left", sx, sy, l - sx - 6, sh
+        elif sx + sw - (l + cw) >= width + 6:
+            place, rx, ry, rw, rh = "right", l + cw + 6, sy, sx + sw - l - cw - 6, sh
+        else:
+            place, rx, ry, rw, rh = "overlay", l + 8, t + 48, width, sh
         while self.grid.count():
-            self.grid.takeAt(0).widget().deleteLater()
-        for i, (cid, tag, top) in enumerate(self.cards):
-            w_ = HeroRow(ctx, cid, tag, top) if rows_mode else HeroCard(ctx, cid, tag, top, compact)
-            self.grid.addWidget(w_, i // cols, i % cols, Qt.AlignTop)
-        self.grid.setSpacing(6 if rows_mode else 8)
-        self.info.setText("%s 版 · %s · %s%s" % (d.meta.get("version"), d.meta.get("updated"), d.source_label(),
-                                                "<br>悬停装备图标看胜率；空间大时显示完整卡片" if rows_mode else ""))
+            item = self.grid.takeAt(0)
+            if item.widget():
+                item.widget().hide()
+                item.widget().deleteLater()
+        if ctx.settings["champ_expand_mode"] == "all":
+            self.recommendation_buttons = {}
+            container = QWidget()
+            cards_layout = QVBoxLayout(container)
+            cards_layout.setContentsMargins(0, 0, 0, 0)
+            cards_layout.setSpacing(8)
+            ordered = [c for c in self.cards if c[1] == "mine"] + [c for c in self.cards if c[1] != "mine"]
+            for cid, tag, best in ordered:
+                cards_layout.addWidget(HeroCard(ctx, cid, tag, best, False))
+            all_scroll = QScrollArea()
+            all_scroll.setObjectName("allHeroRecommendations")
+            all_scroll.setWidgetResizable(True)
+            all_scroll.setFrameShape(QFrame.NoFrame)
+            all_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            all_scroll.setWidget(container)
+            all_scroll.setFixedHeight(int(min(container.sizeHint().height() + 4, sh * 0.76)))
+            self.grid.addWidget(all_scroll, 0, 0)
+        else:
+            row = 0
+            self.recommendation_buttons = {}
+            mine = next((card for card in self.cards if card[1] == "mine"), None)
+            if mine:
+                cid, tag, best = mine
+                current = QWidget()
+                current.setObjectName("currentHero")
+                current_layout = QVBoxLayout(current)
+                current_layout.setContentsMargins(0, 0, 0, 0)
+                current_layout.setSpacing(5)
+                current_layout.addWidget(HeroCard(ctx, cid, tag, best, True, summary_only=True))
+                self.expand_button = self.recommendation_button(cid)
+                current_layout.addWidget(self.expand_button)
+                self.grid.addWidget(current, row, 0)
+                row += 1
+                if self.details_expanded and self.expanded_hero == cid:
+                    self.grid.addWidget(self.recommendation_scroll(mine, sh), row, 0)
+                    row += 1
+            others = [card for card in self.cards if card[1] != "mine"]
+            if others:
+                self.grid.addWidget(lab("可选英雄 · 按强度排序", ctx.S(11), DIM), row, 0)
+                row += 1
+                bench = QWidget()
+                bench_layout = QVBoxLayout(bench)
+                bench_layout.setContentsMargins(0, 0, 0, 0)
+                bench_layout.setSpacing(4)
+                for cid, tag, best in others:
+                    button = self.recommendation_button(cid)
+                    bench_layout.addWidget(HeroRow(ctx, cid, tag, best, summary_only=True, expand_button=button))
+                    if self.details_expanded and self.expanded_hero == cid:
+                        bench_layout.addWidget(self.recommendation_scroll((cid, tag, best), sh))
+                bench_scroll = QScrollArea()
+                bench_scroll.setObjectName("benchStrength")
+                bench_scroll.setWidgetResizable(True)
+                bench_scroll.setFrameShape(QFrame.NoFrame)
+                bench_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+                bench_scroll.setWidget(bench)
+                bench_scroll.setFixedHeight(int(min(bench.sizeHint().height() + 4, sh * (0.30 if self.details_expanded and mine and self.expanded_hero == mine[0] else 0.62 if self.details_expanded else 0.48))))
+                self.grid.addWidget(bench_scroll, row, 0)
+                if self.details_expanded and (not mine or self.expanded_hero != mine[0]):
+                    QTimer.singleShot(0, bench_scroll, lambda scroll=bench_scroll, target=self.details_scroll: scroll.ensureWidgetVisible(target, 0, 8))
+        self.info.setText("%s 版 · %s" % (d.meta.get("version"), d.source_label()))
+        for scroll in self.body.findChildren(QScrollArea):
+            scroll.setStyleSheet("QScrollArea{background:#081018;border:none;}"
+                                "QScrollArea>QWidget>QWidget{background:#081018;}"
+                                "QScrollBar:vertical{background:#112631;width:7px;margin:0;}"
+                                "QScrollBar::handle:vertical{background:#34505e;border-radius:3px;min-height:22px;}"
+                                "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}"
+                                "QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical{background:none;}")
         self._place = (place, rx, ry, rw, rh, t, l)
         self.relayout()
-        over = max(self.width() / max(1, sw - 10), self.height() / max(1, sh - 10))
-        if over > 1.0 and getattr(self, "_shrink", 1.0) > 0.5:  # 仍超出屏幕（字体/图片撑大）：再整体缩小一次
-            self._shrink = getattr(self, "_shrink", 1.0) / over * 0.97
-            self.render()
-            return
-        self._shrink = 1.0
-        if self.report:
-            self.report("选人窗口：客户端 %s，放在“%s”，窗口 %dx%d，缩放 %.2f，%s" % (
-                cl, place, self.width(), self.height(), ctx.auto, "紧凑列表" if rows_mode else "完整卡片"))
 
     def follow_client(self):
         """客户端被移动/改变大小后，窗口跟着重新摆放（用户手动拖过则不动）。"""
@@ -588,6 +674,7 @@ class ChampSelectWindow(QWidget):
             self.render()
 
     def relayout(self):
+        self.collapse_button.setText(display_text("展开" if self.collapsed else "收起"))
         self.body.setVisible(not self.collapsed)
         self.adjustSize()
         if getattr(self, "_moved", False) or not getattr(self, "_place", None):
@@ -645,6 +732,7 @@ class PanelFrame(QFrame):
 
 
 class SidePanel(QWidget):
+    equipment_lock_changed = Signal()
     """停靠在游戏画面一侧；不抢焦点、鼠标穿透。
 
     性能要点（游戏里闪屏/掉帧的根源在这里）：内容在屏幕外的控件树里排版，渲染成一张图后，
@@ -669,15 +757,84 @@ class SidePanel(QWidget):
         self.extent, self._side, self._dpr = {}, "right", 1.0   # 实测的商店/卡片左右边缘；当前停靠侧；显示缩放
         self._scr, self._lg = screens_info()[0], (0, 0, 1920, 1080)
         self.phys_rect = None  # 面板在屏幕上的物理像素区域，画面识别时涂黑它
+        self.equipment_locked = True
+        self._drag_offset = None
+        self.lock_button = QPushButton(display_text("解锁"), self)
+        self.lock_button.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus)
+        self.lock_button.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.lock_button.setFixedSize(44, 24)
+        self.lock_button.setFocusPolicy(Qt.NoFocus)
+        self.lock_button.setStyleSheet("QPushButton{background:#17303e;color:#e6c068;border:1px solid #7c693d;border-radius:5px;font-family:'%s';font-size:11px;}QPushButton:hover{background:#294553;}" % FONT)
+        self.lock_button.clicked.connect(self.toggle_equipment_lock)
         self._later = QTimer(self, singleShot=True, interval=150)
         self._later.timeout.connect(self._present)
         ctx.loader.loaded.connect(lambda *_: self._later.start() if self.isVisible() else None)  # 图片陆续到达 → 合并重绘
+
+    def _equipment_input(self):
+        transparent = self._mode != "shop" or self.equipment_locked
+        if bool(self.windowFlags() & Qt.WindowTransparentForInput) != transparent:
+            self.setWindowFlag(Qt.WindowTransparentForInput, transparent)
+            self._styled = False
+        self.setCursor(Qt.ArrowCursor if transparent else Qt.SizeAllCursor)
+
+    def toggle_equipment_lock(self):
+        if self._mode != "shop":
+            return
+        if not self.equipment_locked:
+            self.save_equipment_position()
+        self.equipment_locked = not self.equipment_locked
+        self._drag_offset = None
+        self.lock_button.setText(display_text("解锁" if self.equipment_locked else "锁定"))
+        self._equipment_input()
+        self._digest = None
+        self._present()
+        self.equipment_lock_changed.emit()
+
+    def _sync_lock_button(self):
+        if self._mode != "shop" or not self.isVisible():
+            self.lock_button.hide()
+            return
+        S = self.ctx.S
+        self.lock_button.setFixedSize(max(42, S(44)), max(24, S(23)))
+        self.lock_button.move(self.x() + self.width() - self.lock_button.width() - S(8), self.y() + S(8))
+        self.lock_button.show()
+        winfx.overlay_style(int(self.lock_button.winId()), click_through=False, exclude_capture=not self.safe)
+
+    def move_equipment(self, pos):
+        l, t, w, h = self._lg
+        x = max(l, min(pos.x(), l + max(0, w - self.width())))
+        y = max(t, min(pos.y(), t + max(0, h - self.height())))
+        self._pos = (round(x), round(y))
+        self.move(*self._pos)
+        self.phys_rect = tuple(round(v) for v in layout.to_native((x, y, self.width(), self.height()), self._scr))
+        self._sync_lock_button()
+
+    def save_equipment_position(self):
+        l, t, w, h = self._lg
+        self.ctx.settings.set("equipment_position", [round(max(0, min(1, (self.x() - l) / max(1, w - self.width()))), 6),
+                                                     round(max(0, min(1, (self.y() - t) / max(1, h - self.height()))), 6)])
+
+    def mousePressEvent(self, event):
+        if self._mode == "shop" and not self.equipment_locked and event.button() == Qt.LeftButton:
+            self._drag_offset = event.globalPosition().toPoint() - self.pos()
+            event.accept()
+
+    def mouseMoveEvent(self, event):
+        if self._drag_offset is not None and event.buttons() & Qt.LeftButton:
+            self.move_equipment(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+
+    def mouseReleaseEvent(self, event):
+        if self._drag_offset is not None and event.button() == Qt.LeftButton:
+            self._drag_offset = None
+            self.save_equipment_position()
+            event.accept()
 
     # 面板放大 1.3 倍，但宽度不超过“画面边缘到游戏界面之间的空白”。商店/三选一的左右边缘优先用实测值
     # （不同机器上商店可能被拖动过、界面缩放不同）；没测到时用默认值：三选一卡片外框约距画面中心 0.56 倍画面高度，
     # 商店面板约 0.52 倍（实测 2560x1440，界面按高度缩放）。
     BASE_W, BIGGER, MARGIN = 372, 1.3, 12
-    CLEAR = {"offer": 0.56, "shop": 0.53, "ov": 0.53}
+    CLEAR = {"offer": 0.56, "shop": 0.68, "ov": 0.53}
 
     def set_extent(self, mode, ext):
         """画面线程量到的左右边缘（占画面宽度的比例，某一侧可为 None）。变化明显时返回 True。"""
@@ -696,10 +853,16 @@ class SidePanel(QWidget):
             self._fit = 1.0
             self._offer_compact = False
         self._mode = mode
+        if mode != "shop":
+            self.equipment_locked = True
+            self._drag_offset = None
+            self.lock_button.setText(display_text("解锁"))
+            self.lock_button.hide()
+        self._equipment_input()
         scr, (l, t, w, h) = logical_game(rect)
         self._scr, self._lg = scr, (l, t, w, h)
         self._dpr = scr["dpr"]
-        ext = self.extent.get(mode) or (None, None)
+        ext = (None, None) if mode == "shop" else self.extent.get(mode) or (None, None)
         half = self.CLEAR[mode] * h / w
         # 实测值只用来“扩大”避让范围（商店被拖动/界面缩放更大时），不用来缩小：
         # 面板很暗时前后对比可能只看出一部分，量小了会让面板压到商店上；量大了最多让面板窄一点。
@@ -709,18 +872,21 @@ class SidePanel(QWidget):
         self.ctx.panel_scale = float(self.ctx.settings["offer_scale"]) if mode == "offer" else 1.0
         ui = float(self.ctx.settings["ui_scale"]) * self.ctx.panel_scale
         want = auto_scale(h) * self.BIGGER
-        wanted_w = self.BASE_W * ui * want
+        base_width = self.BASE_W
+        wanted_w = base_width * ui * want
         pref = self.ctx.settings["dock_side"]
         other = "left" if pref == "right" else "right"
         # 偏好的一侧放得下就用它；放不下就换到空白更大的一侧（比如商店被拖到了偏好的那一侧）
-        side = pref if free[pref] >= 0.8 * wanted_w or free[pref] >= free[other] else other
+        # Held equipment has no shop geometry to avoid: honor the user's side.
+        # Tolerate subpixel differences for other modes so symmetric space cannot flip sides.
+        side = pref if mode == "shop" or free[pref] >= 0.8 * wanted_w or free[pref] >= free[other] - 1.0 else other
         self._side = side
-        k = max(0.55, min(want, free[side] / (self.BASE_W * ui))) if free[side] > 0 else 0.55
+        k = max(0.55, min(want, free[side] / (base_width * ui))) if free[side] > 0 else 0.55
         self.ctx.auto = k * self._fit
         S = self.ctx.S
         a = int(255 * float(self.ctx.settings["panel_opacity"]))
         self.frame = PanelFrame(a, self.safe)  # 无父控件、不显示：只用来排版和渲染
-        self.frame.setFixedWidth(S(self.BASE_W))
+        self.frame.setFixedWidth(S(300 if mode == "shop" and self.ctx.settings["shop_display_mode"] != "original" else base_width))
         lay = QVBoxLayout(self.frame)
         lay.setContentsMargins(S(12), S(10), S(12), S(10))
         lay.setSpacing(S(3))
@@ -744,7 +910,7 @@ class SidePanel(QWidget):
         pm.setDevicePixelRatio(dpr)
         pm.fill(QColor(8, 16, 24) if self.safe else Qt.transparent)
         fr.render(pm, QPoint(), QRegion(), QWidget.RenderFlag.DrawChildren)  # 不画窗口底色：圆角外保持透明
-        digest = hashlib.md5(bytes(pm.toImage().constBits())).digest() + bytes(self._side, "ascii")
+        digest = hashlib.md5(bytes(pm.toImage().constBits())).digest() + bytes(self._side, "ascii") + repr((self._lg, self.ctx.settings["equipment_position"] if self._mode == "shop" else None)).encode("ascii")
         if digest == self._digest and self.isVisible():
             return
         self._digest, self._pm = digest, pm
@@ -756,6 +922,15 @@ class SidePanel(QWidget):
         top = float(self.ctx.settings["panel_top"])
         x = l + w - size.width() - self.MARGIN if self._side == "right" else l + self.MARGIN
         y = t + h * top
+        saved = self.ctx.settings["equipment_position"]
+        if self._mode == "shop":
+            if self._drag_offset is not None:
+                x, y = self.x(), self.y()
+            elif isinstance(saved, (list, tuple)) and len(saved) == 2 and all(isinstance(v, (int, float)) and 0 <= v <= 1 for v in saved):
+                x = l + max(0, w - size.width()) * saved[0]
+                y = t + max(0, h - size.height()) * saved[1]
+            x = max(l, min(x, l + max(0, w - size.width())))
+            y = max(t, min(y, t + max(0, h - size.height())))
         pos = (int(x), int(y))
         if pos != self._pos:
             self._pos = pos
@@ -763,15 +938,24 @@ class SidePanel(QWidget):
         if not self.isVisible():
             if not self._styled:
                 # 普通模式：不出现在截屏里（本程序截图时也会再涂黑一次）。防闪烁模式不用这个特殊显示属性，只靠涂黑
-                winfx.overlay_style(int(self.winId()), click_through=True, exclude_capture=not self.safe)
+                winfx.overlay_style(int(self.winId()), click_through=self._mode != "shop" or self.equipment_locked, exclude_capture=not self.safe)
                 self._styled = True
             self.show()
             winfx.raise_topmost(int(self.winId()))
         nat = layout.to_native((pos[0], pos[1], size.width(), size.height()), self._scr)
         self.phys_rect = tuple(int(v) for v in nat)
         self.update()
+        self._sync_lock_button()
 
     def dismiss(self):
+        self._later.stop()  # 取消已排队的图片重绘，避免隐藏后被 _present 再次显示
+        if not self.equipment_locked:
+            self.save_equipment_position()
+        self.equipment_locked = True
+        self._drag_offset = None
+        self.lock_button.setText(display_text("解锁"))
+        self.lock_button.hide()
+        self._equipment_input()
         if self.isVisible():
             self.hide()
         self._digest, self.phys_rect = None, None
@@ -789,51 +973,67 @@ class SidePanel(QWidget):
         col.addWidget(lab(title, S(15), TXT, True))
         col.addWidget(lab(sub, S(11), DIM))
         rl.addLayout(col, 1)
+        if self._mode == "shop":
+            rl.addSpacing(self.lock_button.width() + S(8))
         lay.addWidget(row)
 
     # -- 商店
     def show_shop(self, hid, owned, gold, game_rect):
         self._last = lambda: self.show_shop(hid, owned, gold, game_rect)
         ctx, d, S = self.ctx, self.ctx.data, self.ctx.S
+        original = ctx.settings["shop_display_mode"] == "original"
+        mode = "original" if original else "simple"
+        prefix = "shop_" + mode + "_"
+        count = 1 if ctx.settings[prefix + "build_count"] == 1 else 3
+        purchase = bool(ctx.settings[prefix + "purchase_status"])
         lay = self._fresh(game_rect)
-        hero = d.hero(hid) if hid else None
-        summ = d.summary(hid) if hid else None
-        if summ:
-            sub = ("%s · 胜率 %s" % (tier_text(summ["tier"]), pct(summ["winRate"]))) if summ["winRate"] is not None \
-                else "%s · 排名 %d/%d" % (tier_text(summ["tier"]), summ["rank"], d.meta["total"])
-        else:
-            sub = "数据 %s 版" % d.meta.get("version")
-        self.header(lay, hid, "推荐出装 · %s" % (hero["title"] if hero else "未识别英雄"), "%s &nbsp;|&nbsp; 金币 %d" % (sub, gold))
-        lite = ctx.settings["preset"] == "lite"     # 精简：只留胜率最高的 3 件 + 一套三件套
+        hero, summ = d.hero(hid) if hid else None, d.summary(hid) if hid else None
+        sub = ("%s · 胜率 %s" % (tier_text(summ["tier"]), pct(summ["winRate"]))) if summ and summ["winRate"] is not None else "数据 %s 版" % d.meta.get("version")
+        if purchase:
+            sub += " &nbsp;|&nbsp; 金币 %d" % gold
+        self.header(lay, hid, "推荐出装 · %s" % (hero["title"] if hero else "未识别英雄"), sub)
+        def prepare(rows):
+            result = [dict(item, gap=max(0, item["left"] - gold)) for item in rows]
+            if not purchase:
+                for item in result:
+                    item.pop("state", None)
+            return result
         if not hid or not d.detail_cached(hid):
             lay.addWidget(lab("正在获取英雄数据…", S(12), DIM))
         else:
             top = advisor.top_items_model(d, hid, owned, gold)
             if top:
                 lay.addWidget(section_title(ctx, "胜率最高的 3 件装备（不含鞋子）"))
-                items = [dict(i, gap=max(0, i["left"] - gold)) for i in top]
-                lay.addWidget(build_row(ctx, items, "<br>".join(
-                    "<span style='color:%s'>%s</span> %.1f%% · %d场" % (GREEN if i["winRate"] >= .5 else RED,
-                                                                       esc(i["name"]), i["winRate"] * 100, i["games"])
-                    for i in top), icon=44, name_w=64))
-                lay.addWidget(section_title(ctx, "核心三件套（不含鞋子）"))
-            for b in advisor.shop_model(d, hid, owned, gold, 1 if lite else 3):
-                items = [dict(i, gap=max(0, i["left"] - gold)) for i in b["items"]]
-                left = "全部已购" if b["left"] == 0 else "还需 %d 金币" % b["left"]
-                wr, tail = build_stats({"winRate": b["winRate"], "playCount": b["play"], "pickRate": b["pick"]})
-                lay.addWidget(build_row(ctx, items, "%s<br><span style='color:%s'>%s</span><br>%s<br>%s" % (
-                    esc(b["label"] + (" · " + d.source_label(b["source"]) if b.get("source") else "")),
-                    GREEN if (b["winRate"] or 0) >= .5 else DIM, wr, tail, left), icon=44, name_w=64))
-        det = d.detail_cached(hid) if hid else None
-        item_source = (det or {}).get("itemStats") or {}
-        if not lite:
-            lay.addWidget(lab("绿色√ 已拥有 · 金边 当前买得起 · %s" % (
-                "单件装备：%s" % d.source_label(item_source["source"]) if item_source.get("source") else "暂无单件装备统计"),
-                S(10), DIM, wrap=True))
+                items = prepare(top)
+                if original:
+                    info = "<br>".join("<span style='color:%s'>%s</span> %.1f%% · %d场" % (
+                        GREEN if i["winRate"] >= .5 else RED, esc(i["name"]), i["winRate"] * 100, i["games"]) for i in top)
+                    lay.addWidget(build_row(ctx, items, info, icon=44, name_w=60, show_prices=purchase, info_width=128))
+                else:
+                    lay.addWidget(build_row(ctx, items, "", icon=44, name_w=80, show_prices=purchase, item_stats=True))
+            lay.addWidget(section_title(ctx, "核心三件套（不含鞋子）"))
+            for build in advisor.shop_model(d, hid, owned, gold, count):
+                items = prepare(build["items"])
+                wr, tail = build_stats({"winRate": build["winRate"], "playCount": build["play"], "pickRate": build["pick"]})
+                info = "<span style='color:%s'>%s</span><br>%s" % (GREEN if (build["winRate"] or 0) >= .5 else DIM, wr, tail)
+                if original:
+                    info = esc(build["label"] + (" · " + d.source_label(build["source"]) if build.get("source") else "")) + "<br>" + info
+                if purchase:
+                    info += "<br>" + ("全部已购" if build["left"] == 0 else "还需 %d 金币" % build["left"])
+                lay.addWidget(build_row(ctx, items, info, icon=44, name_w=60 if original else 56,
+                                        show_prices=purchase, info_width=128 if original else 80))
+        if original:
+            item_stats = ((d.detail_cached(hid) or {}).get("itemStats") or {}) if hid else {}
+            source = "单件装备：%s" % d.source_label(item_stats["source"]) if item_stats.get("source") else "暂无单件装备统计"
+            legend = "绿色√ 已拥有 · 金边 当前买得起 · " if purchase else ""
+            lay.addWidget(lab(legend + source, S(10), DIM, wrap=True))
         self._place(game_rect)
 
     # -- 海克斯
     def show_offer(self, hid, ev, game_rect):
+        if self.ctx.settings["offer_display_mode"] == "detailed":
+            from detailed_offer import render_offer
+            return render_offer(self, hid, ev, game_rect)
         self._last = lambda: self.show_offer(hid, ev, game_rect)
         ctx, d, S = self.ctx, self.ctx.data, self.ctx.S
         lay = self._fresh(game_rect, "offer")
@@ -845,26 +1045,24 @@ class SidePanel(QWidget):
             label += " 梯队"
         self.header(lay, hid, "海克斯强化 · %s" % (hero["title"] if hero else "未识别英雄"),
                     "已选 %d 个 &nbsp;|&nbsp; 强化数据 %s" % (len(ev["chosen"]), esc(label)))
+        self._offer_build_reference = next(iter(d.builds(hid, 1)), None) if hid and ctx.settings["aug_notes"] else None
         self._n_opts = len(ev["options"])
-        rank = sorted((o for o in ev["options"] if o.get("order")), key=lambda o: o["order"])
-        if rank:
-            lay.addWidget(lab("推荐顺序：" + " &gt; ".join("<b style='color:%s'>%s</b>" % (GOLD if i == 0 else TXT, esc(o["name"]))
-                                                       for i, o in enumerate(rank)), S(12), TXT, wrap=True))
-        for i, o in enumerate(ev["options"]):
-            lay.addWidget(self._option(o, i + 1))
-        if ctx.settings["preset"] == "lite" or self._offer_compact:         # 精简：不显示已选强化和说明文字
-            self._place(game_rect)
-            return
+        for i, option in enumerate(ev["options"]):
+            lay.addWidget(self._option(option, i + 1))
         if ev["chosen"]:
-            lay.addWidget(section_title(ctx, "已选强化"))
-            lay.addWidget(lab("&nbsp;&nbsp;".join("<span style='color:%s'>%s</span> %s" % (
-                RARITY_COL[c["rarity"]], esc(c["name"]),
-                pct(c["wr"], 0) if c["wr"] is not None else tier_text(c["tier"]))
-                for c in ev["chosen"]), S(11), TXT, wrap=True, width=S(346)))
-        lay.addWidget(lab("综合 = 单项胜率 + 组合加分（该英雄高胜率三件组合，真实统计）+ 联动（关键词推断）"
-                          + ("· 套路说明按强化描述推断，出装为该英雄真实统计" if ctx.settings["aug_notes"] else "")
-                          + " · 选错了可按撤销键",
-                          S(10), DIM, wrap=True))
+            chosen = QWidget()
+            chips = QGridLayout(chosen)
+            chips.setContentsMargins(0, S(5), 0, 0)
+            chips.setHorizontalSpacing(S(12))
+            for i, item in enumerate(ev["chosen"]):
+                chip = QWidget()
+                row = QHBoxLayout(chip)
+                row.setContentsMargins(0, 0, 0, 0)
+                row.setSpacing(S(5))
+                row.addWidget(PixLabel(ctx, item.get("icon"), S(22), S(22), 4))
+                row.addWidget(lab("已选 · " + esc(item["name"]), S(10), DIM, wrap=True), 1)
+                chips.addWidget(chip, i // 2, i % 2)
+            lay.addWidget(chosen)
         self._place(game_rect)
 
     def _option(self, o, idx):
@@ -872,89 +1070,92 @@ class SidePanel(QWidget):
         box = QFrame()
         box.setObjectName("opt")
         best = o.get("best")
-        box.setStyleSheet("#opt{background:%s;border:1px solid %s;border-radius:8px;}" % (
-            "rgba(230,192,104,0.10)" if best else "rgba(255,255,255,0.04)", "#a8863e" if best else "#25404f"))
-        bl = QHBoxLayout(box)
-        bl.setContentsMargins(S(8), S(6), S(8), S(6))
-        bl.setSpacing(S(8))
-        bl.addWidget(PixLabel(ctx, o["icon"], S(46), S(46), 8, RARITY_COL[o["rarity"]]), 0, Qt.AlignTop)
-        col = QVBoxLayout()
-        col.setSpacing(S(1))
-        tcol = TIER_COL.get(o["tier"], DIM)
-        rank = "第%d/%d" % (o["rank"], o["total"]) if o["rank"] else ""
-        pos = {1: "左", 2: "中", 3: "右"}[idx] if self._n_opts == 3 else (
-            "从左第%d张" % idx if self._n_opts == 4 else "已识别")
-        order = o.get("order")
-        col.addWidget(lab("<span style='color:%s'>%s</span> &nbsp;<b>%s</b> &nbsp;<span style='color:%s;font-size:%dpx'>%s</span>%s" % (
-            DIM, pos, esc(o["name"]), RARITY_COL[o["rarity"]], S(10), o["rname"],
-            "&nbsp; <b style='color:%s'>%s</b>" % (GOLD if best else DIM, "★ 首选" if best else "第%d选" % order)
-            if order else ""), S(14)))
-        if o["source"] != "hero":
-            stat = "<span style='color:%s'>暂无该英雄的统计</span>" % DIM
-        elif o["wr"] is not None:
-            stat = "胜率 <b style='color:%s'>%.1f%%</b> &nbsp; <span style='color:%s'>%s</span> &nbsp; %s" % (
-                GREEN if o["wr"] >= .5 else RED, o["wr"] * 100, tcol, tier_text(o["tier"]), rank)
-        else:
-            stat = "梯队 <b style='color:%s'>%s</b> &nbsp; %s%s &nbsp;<span style='color:%s'>(op.gg 无胜率)</span>" % (
-                tcol, tier_text(o["tier"]), rank, " &nbsp; 综合分 %.0f" % o["perf"] if o["perf"] else "", DIM)
-        col.addWidget(lab(stat, S(12), TXT))
-        lite = ctx.settings["preset"] == "lite" or self._offer_compact
-        if lite:   # 精简：名称、胜率、综合分、套路一行、冲突提示
-            note = o.get("note") if ctx.settings["aug_notes"] else None
-            line = "综合 <b>%.1f</b>" % (o["final"] * 100) if o.get("final") is not None else ""
-            if note and note["styles"]:
-                line += " &nbsp;<span style='color:%s'>%s</span>" % (GOLD, " / ".join(note["styles"]))
-            if line:
-                col.addWidget(lab(line, S(11), TXT, wrap=True, width=S(268)))
-            if note and note["warn"]:
-                col.addWidget(lab("<span style='color:%s'>⚠ %s</span>" % (YELLOW, esc(note["warn"])), S(11), TXT,
-                                  wrap=True, width=S(268)))
-            bl.addLayout(col, 1)
-            return box
-        if o.get("final") is not None:
-            parts = ["单项 %.1f" % (o["score"] * 100)]
-            if o.get("combo"):
-                parts.append("<span style='color:%s'>组合 +%.1f</span>" % (GREEN, o["combo"] * 100))
-            if o.get("tag_bonus"):
-                parts.append("<span style='color:%s'>联动 %+.1f</span>" % (GREEN if o["tag_bonus"] > 0 else RED,
-                                                                          o["tag_bonus"] * 100))
-            col.addWidget(lab("综合 <b>%.1f</b> = %s" % (o["final"] * 100, " ".join(parts)), S(11), TXT))
+        box.setStyleSheet("#opt{background:%s;border:1px solid %s;border-radius:9px;}" % (
+            "rgba(230,192,104,0.09)" if best else "rgba(255,255,255,0.035)", GOLD if best else "#25404f"))
+        outer = QVBoxLayout(box)
+        outer.setContentsMargins(S(12), S(10), S(12), S(10))
+        outer.setSpacing(S(8))
+        header = QHBoxLayout()
+        header.setSpacing(S(8))
+        pos = {1: "左", 2: "中", 3: "右"}[idx] if self._n_opts == 3 else "第%d张" % idx
+        header.addWidget(lab(pos, S(11), DIM), 0, Qt.AlignVCenter)
+        header.addWidget(PixLabel(ctx, o.get("icon"), S(30), S(30), 6, RARITY_COL[o["rarity"]]))
+        header.addWidget(lab("<b>%s</b> <span style='color:%s'>%s</span>" % (
+            esc(o["name"]), RARITY_COL[o["rarity"]], o["rname"]), S(13), TXT, wrap=True), 1)
+        badge = "★ 首选" if best else "第%d选" % o["order"] if o.get("order") else "暂无排名"
+        header.addWidget(lab(badge, S(12), GOLD if best else DIM, best))
+        outer.addLayout(header)
+        metrics = QHBoxLayout()
+        metrics.setSpacing(S(14))
+        metrics.addWidget(lab(tier_text(o.get("tier")), S(18), TIER_COL.get(o.get("tier"), DIM), True))
+        winrate = "%.1f%%" % (o["wr"] * 100) if o.get("wr") is not None else "—"
+        metrics.addWidget(lab("<span style='font-size:%dpx;color:%s'>胜率</span> <b>%s</b>" % (S(10), DIM, winrate), S(18), GREEN if (o.get("wr") or 0) >= .5 else DIM))
+        score = "%.1f" % (o["final"] * 100) if o.get("final") is not None else "—"
+        metrics.addWidget(lab("<span style='font-size:%dpx;color:%s'>综合</span> <b>%s</b>" % (S(10), DIM, score), S(18), TXT))
+        metrics.addStretch()
+        outer.addLayout(metrics)
+        if o.get("source") != "hero":
+            outer.addWidget(lab("暂无该英雄统计 · 不参与推荐排序", S(10), DIM, wrap=True))
+        divider = QFrame()
+        divider.setFrameShape(QFrame.HLine)
+        divider.setStyleSheet("color:#29404a;")
+        outer.addWidget(divider)
+        advice = QVBoxLayout()
+        advice.setSpacing(S(4))
+        def line(title, text, color=TXT):
+            advice.addWidget(lab("<span style='color:%s'>%s</span>　%s" % (DIM, title, text), S(11), color, wrap=True, width=S(322)))
+        note = o.get("note") if ctx.settings["aug_notes"] else None
+        fc = {"高": GREEN, "中": GOLD, "一般": DIM}.get(o.get("fit"), DIM)
+        styles = " / ".join(esc(x) for x in note["styles"]) if note and note["styles"] else "通用"
+        line("套路推断" if o.get("source") != "hero" else "套路", "<b style='color:%s'>%s</b> · 适配%s" % (GOLD, styles, o["fit"]))
         ci = o.get("combo_info")
         if ci:
-            have = "已选 %s，" % "+".join(esc(x) for x in ci["have"]) if ci["have"] else ""
             need = [x for x in ci["others"] if x not in ci["have"]]
-            col.addWidget(lab("<span style='color:%s'>★ 组合</span> %s%s → 胜率 <b>%.1f%%</b>（%d 场）" % (
-                GOLD, have, ("再拿 " + "+".join(esc(x) for x in need)) if need else "已凑齐", ci["winRate"] * 100,
-                ci["games"]), S(11), TXT, wrap=True, width=S(268)))
-        fc = {"高": GREEN, "中": GOLD, "一般": DIM}[o["fit"]]
-        note = o.get("note") if ctx.settings["aug_notes"] else None
+            line("组合", ("已选 " + "、".join(esc(x) for x in ci["have"]) + "；" if ci["have"] else "") +
+                 ("再拿 " + " ＋ ".join(esc(x) for x in need) if need else "已凑齐"), GOLD)
+            line("统计", "完整组合胜率 <b>%.1f%%</b> · %d场" % (ci["winRate"] * 100, ci["games"]), GREEN)
         if note:
-            style = "适合 <b style='color:%s'>%s</b>" % (GOLD, " / ".join(note["styles"])) if note["styles"] \
-                else "<span style='color:%s'>通用效果，不挑套路</span>" % DIM
-            col.addWidget(lab("适配 <b style='color:%s'>%s</b> &nbsp;%s" % (fc, o["fit"], style), S(11), TXT,
-                              wrap=True, width=S(268)))
-            for s in note["links"]:
-                col.addWidget(lab("<span style='color:%s'>↔</span> %s" % (GREEN, esc(s)), S(11), TXT,
-                                  wrap=True, width=S(268)))
+            for text in note["links"]:
+                line("联动", esc(text))
             if note["warn"]:
-                col.addWidget(lab("<span style='color:%s'>⚠ %s</span>" % (YELLOW, esc(note["warn"])), S(11), TXT,
-                                  wrap=True, width=S(268)))
-            b = note["build"]
-            if b:
-                col.addWidget(lab("<span style='color:%s'>出装</span> %s%s：%s" % (
-                    DIM, "走%s路线" % b["label"],
-                    "（胜率 %.0f%%）" % (b["winRate"] * 100) if b.get("winRate") else "",
-                    " → ".join(esc(n) for n in b["items"])), S(11), TXT, wrap=True, width=S(268)))
-            elif note.get("nobuild"):
-                col.addWidget(lab("出装 这个英雄很少走对应路线，选了仍按常用出装", S(11), DIM, wrap=True, width=S(268)))
+                line("注意", esc(note["warn"]), YELLOW)
+            build = note.get("build")
+            if build and build.get("items"):
+                line("出装", esc(build["label"]) + (" · 胜率%.0f%%" % (build["winRate"] * 100) if build.get("winRate") else "") + "：" + " → ".join(esc(x) for x in build["items"]))
+            else:
+                if note.get("nobuild"):
+                    line("出装说明", "该英雄较少走对应路线，可参考常规出装")
+                reference = getattr(self, "_offer_build_reference", None)
+                if reference:
+                    line("常规出装参考", " → ".join(esc(item["name"]) for item in reference["items"]))
+                else:
+                    line("出装参考", "暂无完整出装数据", DIM)
         else:
-            col.addWidget(lab("适配 <b style='color:%s'>%s</b> <span style='color:%s'>%s</span>" % (
-                fc, o["fit"], DIM, esc(o["fit_reason"])), S(11), TXT, wrap=True, width=S(268)))
-        if o["follow"]:
-            col.addWidget(lab("后续可搭配：" + " · ".join("<span style='color:%s'>%s%s</span>" % (
-                RARITY_COL[f["rarity"]], esc(f["name"]), "(组合)" if f.get("combo_mate") else "")
-                for f in o["follow"]), S(11), DIM, wrap=True, width=S(268)))
-        bl.addLayout(col, 1)
+            line("适配", esc(o["fit_reason"]), fc)
+        if o.get("follow"):
+            advice.addWidget(lab("后续搭配", S(10), DIM))
+            follow = QHBoxLayout()
+            follow.setSpacing(S(10))
+            used = 0
+            for item in o["follow"]:
+                chip = QWidget()
+                cell = QHBoxLayout(chip)
+                cell.setContentsMargins(0, 0, 0, 0)
+                cell.setSpacing(S(4))
+                cell.addWidget(PixLabel(ctx, item.get("icon"), S(20), S(20), 4))
+                cell.addWidget(lab(esc(item["name"]) + (" · 组合" if item.get("combo_mate") else ""), S(10), RARITY_COL[item["rarity"]]))
+                width = chip.sizeHint().width()
+                if used and used + S(10) + width > S(322):
+                    follow.addStretch()
+                    advice.addLayout(follow)
+                    follow = QHBoxLayout()
+                    follow.setSpacing(S(10))
+                    used = 0
+                follow.addWidget(chip)
+                used += width + (S(10) if used else 0)
+            follow.addStretch()
+            advice.addLayout(follow)
+        outer.addLayout(advice)
         return box
 
     def show_overview(self, hid, game_rect):
@@ -976,14 +1177,6 @@ class SidePanel(QWidget):
         fr.layout().activate()
         h = fr.layout().sizeHint().height()
         room = (float(self.ctx.settings["panel_bottom"]) - float(self.ctx.settings["panel_top"])) * self._lg[3]
-        if h > room and self._mode == "offer" and self.ctx.panel_scale > 1 and not self._offer_compact:
-            self._offer_compact = True
-            self._refit = True
-            try:
-                self._last()
-            finally:
-                self._refit = False
-            return
         if h > room and self._fit > 0.55 and self._last:  # 内容比可用高度高：按比例缩小后重排一次
             self._fit *= max(0.55, room / h)
             self._refit = True
@@ -1140,6 +1333,7 @@ class ControlWindow(QWidget):
     toggle_side = Signal()
     scale_changed = Signal(float)
     preview = Signal()
+    preview_requested = Signal(str)
     refresh_data = Signal()
     run_check = Signal()
     export_diag = Signal()
@@ -1151,134 +1345,519 @@ class ControlWindow(QWidget):
         super().__init__()
         self.setWindowTitle(display_text(webutil.VERSION_TITLE))
         self.setWindowIcon(make_icon())
-        self.setMinimumWidth(520)
+        self.resize(900, 640)
+        self.setMinimumSize(760, 520)
         self.setStyleSheet("QWidget{background:#0c1a24;color:%s;font-family:'%s';font-size:13px;}"
-                           "QPushButton{background:#17303e;border:1px solid #2c4a5a;border-radius:6px;padding:6px 12px;}"
+                           "QPushButton{background:#17303e;border:1px solid #2c4a5a;border-radius:7px;padding:8px 14px;}"
                            "QPushButton:hover{background:#1f4152;border-color:%s;}"
-                           "QPlainTextEdit{background:#08121a;border:1px solid #1d3441;border-radius:6px;color:#9fb6c3;"
-                           "font-size:11px;}" % (TXT, FONT, GOLD))
-        outer = QVBoxLayout(self)
+                           "QPushButton#primary{background:#e6c068;color:#101c24;font-weight:bold;}"
+                           "QPushButton#tray{border:none;background:transparent;color:#8da3b0;}"
+                           "QListWidget{background:#09151e;border:none;outline:none;padding:8px;}"
+                           "QListWidget::item{padding:12px 14px;margin:2px 0;border-radius:6px;color:#8da3b0;}"
+                           "QListWidget::item:selected{background:#213641;color:#e6c068;}"
+                           "QListWidget::item:hover{background:#172a35;}"
+                           "QScrollArea{border:none;background:#0c1a24;}"
+                           "QPlainTextEdit{background:#08121a;border:1px solid #25404f;border-radius:6px;padding:8px;}"
+                           "QComboBox,QSpinBox,QKeySequenceEdit{background:#132a36;border:1px solid #34505e;border-radius:5px;padding:6px;}"
+                           "QCheckBox{spacing:8px;padding:5px 0;}"
+                           "QScrollBar:vertical{background:#112631;width:8px;}"
+                           "QScrollBar::handle:vertical{background:#34505e;min-height:20px;border-radius:4px;}"
+                           "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}" % (TXT, FONT, GOLD))
+        self._status = {}
+        self.settings_window = self  # Existing controller callers now address this single window.
+        self._build_settings(settings, hotkeys)
+        self._home_values = dict(settings.v)
+        self._build_home()
+        self.setting_changed.connect(self._home_setting_changed)
+        self._refresh_home()
+
+        self.navigation.setCurrentRow(0)
+
+    def _build_home(self):
+        home = QVBoxLayout(self.home_page)
+        home.setContentsMargins(28, 24, 28, 18)
+        home.setSpacing(14)
+        heading = QVBoxLayout()
+        heading.setSpacing(4)
+        heading.addWidget(lab("首页", 24, TXT, True))
+        heading.addWidget(lab("查看运行概况，按自己的习惯设置功能。", 11, DIM, wrap=True))
+        home.addLayout(heading)
+
+        card = QFrame()
+        card.setObjectName("homeStatus")
+        card.setStyleSheet("QFrame#homeStatus{background:#112631;border:1px solid #233d49;border-radius:10px;}"
+                          "QFrame#homeStatus QLabel{background:transparent;border:none;}")
+        status = QVBoxLayout(card)
+        status.setContentsMargins(16, 14, 16, 14)
+        status.setSpacing(8)
+        status.addWidget(lab("运行概况", 11, DIM))
+        row = QHBoxLayout()
+        self.home_ready = lab("正在准备助手…", 17, TXT, True, wrap=True)
+        row.addWidget(self.home_ready, 1)
+        self.home_diagnostics = QPushButton(display_text("查看诊断"))
+        self.home_diagnostics.clicked.connect(lambda: self.navigation.setCurrentRow(6))
+        self.home_diagnostics.hide()
+        row.addWidget(self.home_diagnostics)
+        status.addLayout(row)
+        self.home_client = lab("客户端　等待连接", 11, DIM, wrap=True)
+        self.home_game = lab("游戏　　未在对局中", 11, DIM, wrap=True)
+        status.addWidget(self.home_client)
+        status.addWidget(self.home_game)
+        home.addWidget(card)
+
+        guide = QFrame()
+        guide.setObjectName("setupGuide")
+        guide.setStyleSheet("QFrame#setupGuide{background:#24291f;border:1px solid #6a5b36;border-radius:10px;}"
+                           "QFrame#setupGuide QLabel{background:transparent;border:none;}")
+        guide_layout = QHBoxLayout(guide)
+        guide_layout.setContentsMargins(16, 14, 16, 14)
+        copy = QVBoxLayout()
+        copy.setSpacing(5)
+        copy.addWidget(lab("首次使用，先设置好再进游戏", 13, GOLD, True, wrap=True))
+        self.home_setup_note = lab("请逐项检查下方功能，选择显示样式和快捷键，并在对应页面预览效果。设置会自动保存。", 11, DIM, wrap=True)
+        copy.addWidget(self.home_setup_note)
+        guide_layout.addLayout(copy, 1)
+        self.home_setup_button = QPushButton(display_text("开始设置"))
+        self.home_setup_button.setObjectName("primary")
+        self.home_setup_button.clicked.connect(self.open_settings)
+        guide_layout.addWidget(self.home_setup_button)
+        home.addWidget(guide)
+
+        home.addWidget(lab("功能状态", 14, TXT, True))
+        grid = QGridLayout()
+        grid.setSpacing(10)
+        self.home_feature_buttons = {}
+        self.home_feature_states = {}
+        self.home_feature_hints = {}
+        for i, (key, title, page) in enumerate((("show_champ_select", "选人参考", 1),
+                ("show_shop_panel", "出装推荐", 2), ("show_offer_panel", "海克斯推荐", 3),
+                ("post_game_report", "赛后战报", 4))):
+            button = QPushButton()
+            button.setMinimumHeight(90)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setAccessibleName(display_text(title + "设置"))
+            button.setStyleSheet("QPushButton{background:#10232e;border:1px solid #29404d;border-radius:9px;padding:0;}"
+                                "QPushButton:hover{background:#182f3b;border-color:#a48b52;}")
+            box = QVBoxLayout(button)
+            box.setContentsMargins(14, 12, 14, 12)
+            box.setSpacing(7)
+            top = QHBoxLayout()
+            top.addWidget(lab(title, 13, TXT, True), 1)
+            state = lab("", 10)
+            top.addWidget(state)
+            box.addLayout(top)
+            hint = lab("", 10, DIM, wrap=True)
+            box.addWidget(hint)
+            for label in button.findChildren(QLabel):
+                label.setAttribute(Qt.WA_TransparentForMouseEvents)
+                label.setStyleSheet(label.styleSheet() + ";background:transparent;border:none;")
+            button.clicked.connect(lambda checked=False, index=page: self.navigation.setCurrentRow(index))
+            grid.addWidget(button, i // 2, i % 2)
+            self.home_feature_buttons[key] = button
+            self.home_feature_states[key] = state
+            self.home_feature_hints[key] = hint
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        home.addLayout(grid)
+        home.addStretch(1)
+        self.home_credits = lab(
+            "原作者：steampunk boy　·　"
+            "<a style='color:%s' href='https://github.com/steampunkboy666/Hex-helper'>原版开源仓库</a>" % GOLD,
+            10, DIM, wrap=True)
+        self.home_credits.setOpenExternalLinks(True)
+        self.home_credits.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        home.addWidget(self.home_credits)
+        footer = QHBoxLayout()
+        footer.addWidget(lab("保持程序运行，即可在选人和对局中使用。", 10, DIM, wrap=True), 1)
+        tray = QPushButton(display_text("最小化到托盘"))
+        tray.setObjectName("tray")
+        tray.clicked.connect(self.hide_to_tray)
+        footer.addWidget(tray)
+        home.addLayout(footer)
+
+    def _home_setting_changed(self, key, value):
+        self._home_values[key] = value
+        self._refresh_home()
+
+    def refresh_home_settings(self, settings):
+        self._home_values.update(settings.v)
+        self._refresh_home()
+
+    def _refresh_home_features(self):
+        values = self._home_values
+        for key, label in self.home_feature_states.items():
+            enabled = bool(values[key])
+            label.setText(display_text("● 已开启" if enabled else "○ 已关闭"))
+            label.setStyleSheet("color:%s;background:transparent;border:none;" % (GREEN if enabled else DIM))
+        champ = "全部展开" if values["champ_expand_mode"] == "all" else "一次仅展开一个"
+        champ += " · 包含队友" if values["include_teammates"] else " · 当前与板凳英雄"
+        mode = values["shop_display_mode"]
+        shop = "%s · %d 套推荐<br>%s %s 显示" % (
+            "详细版" if mode == "original" else "简洁版", values["shop_" + mode + "_build_count"],
+            "按一下" if values["shop_trigger_mode"] == "press" else "按住", esc(values["hotkeys"]["shop"]))
+        offer = "详细版" if values["offer_display_mode"] == "detailed" else "简洁版"
+        offer += " · 自动识别强化" if values["augment_ocr"] else " · 强化识别已关闭"
+        for key, hint in (("show_champ_select", champ), ("show_shop_panel", shop),
+                          ("show_offer_panel", offer), ("post_game_report", "对局结束后展示表现并保存战报图片")):
+            self.home_feature_hints[key].setText(display_text(hint))
+
+    def open_settings(self):
+        self.navigation.setCurrentRow(1)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def hide_to_tray(self):
+        self.hide()
+
+    def _shortcut_feedback(self, message):
+        for label in self.shortcut_messages:
+            label.setText(message)
+
+    def _refresh_home(self):
+        self._refresh_home_features()
+        needs_ocr = bool(self._home_values["augment_ocr"] and self._home_values["show_offer_panel"])
+        # Full diagnostic strings stay in settings; the home shows only actionable state.
+        failures = [(k, t) for k, (t, ok) in self._status.items()
+                    if (k == "data" or (k == "ocr" and needs_ocr)) and ok is False]
+        self.home_diagnostics.setVisible(bool(failures))
+        if failures:
+            names = {"data": "数据加载异常", "ocr": "强化识别异常"}
+            message = " / ".join(names[k] for k, _ in failures)
+            self.home_ready.setText(display_text("● " + message))
+            self.home_ready.setStyleSheet("color:%s;background:transparent;font-size:17px;font-weight:bold;" % RED)
+            self.home_ready.setToolTip(display_text("前往诊断与反馈查看详情"))
+        else:
+            data_text, data_ok = self._status.get("data", ("", None))
+            data_ready = data_ok is True or (data_ok is None and "版" in data_text)
+            ready = data_ready and (not needs_ocr or self._status.get("ocr", ("", None))[1] is True)
+            self.home_ready.setText(display_text("● 助手已就绪" if ready else "● 正在准备助手…"))
+            self.home_ready.setStyleSheet("color:%s;background:transparent;font-size:17px;font-weight:bold;" % (GREEN if ready else GOLD))
+            self.home_ready.setToolTip("")
+        text, ok = self._status.get("client", ("", None))
+        client = "已连接" if ok is True else "连接异常" if ok is False else "等待连接"
+        self.home_client.setText(display_text("客户端　" + client))
+        self.home_game.setText(display_text("游戏　　" + self._status.get("game", ("未在对局中", None))[0]))
+
+    def _build_settings(self, settings, hotkeys):
+        import config
+        outer = QHBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        content = QWidget()
-        scroll.setWidget(content)
-        outer.addWidget(scroll)
-        available = self.screen().availableGeometry()
-        self.resize(min(640, available.width()), min(850, max(300, available.height() - 80)))
-        lay = QVBoxLayout(content)
-        lay.setContentsMargins(16, 14, 16, 14)
-        lay.setSpacing(8)
-        lay.addWidget(lab("Hex Helper <span style='font-size:13px;color:#8da3b0'>海克斯大乱斗助手</span>", 20, GOLD, True))
-        lay.addWidget(lab("保持本程序运行即可：选人时自动弹出推荐，进游戏后打开商店/出现强化选择时自动在画面一侧提示。", 12, DIM, wrap=True))
-        if settings["region"] == "TW":
-            lay.addWidget(lab("台服 · 繁體中文　｜　推薦採用資料站共用統計", 12, GOLD))
-        about = lab("作者 steampunk boy · <a style='color:%s' href='https://github.com/steampunkboy666/Hex-helper'>github.com/steampunkboy666/Hex-helper</a>"
-                    " · 许可 CC BY-NC-ND 4.0：可免费使用和原样分享，禁止商用，未经授权不得发布修改版" % GOLD, 11, DIM, wrap=True)
-        about.setOpenExternalLinks(True)
-        lay.addWidget(about)
-        self.update_lab = lab("", 12, GOLD, wrap=True)   # 发现新版本时才显示
-        self.update_lab.setOpenExternalLinks(True)
-        self.update_lab.hide()
-        lay.addWidget(self.update_lab)
-        self.rows = {}
-        for key, name in (("data", "数据"), ("client", "客户端"), ("game", "游戏"), ("shop", "商店面板"), ("ocr", "海克斯识别")):
-            r = QHBoxLayout()
-            r.addWidget(lab(name, 13, DIM, width=84))
-            v = lab("…", 13, TXT, wrap=True)
-            r.addWidget(v, 1)
-            r.setAlignment(Qt.AlignTop)
-            self.rows[key] = v
-            lay.addLayout(r)
-        hk = settings["hotkeys"]
-        lay.addWidget(lab("商店面板：按游戏里的商店键（%s）或用鼠标点金币打开商店时自动出现，再按 %s、Esc 或点 × 关闭时消失"
-                          "（聊天打字时不算）。没跟上时可用 <b>%s</b> 手动开关。" % (settings["shop_key"], settings["shop_key"], hk["shop"]),
-                          12, TXT, wrap=True))
-        lay.addWidget(lab("其他快捷键（都是组合键，不会和游戏按键冲突）：<b>%s</b> 强化速查 &nbsp; <b>%s</b> 撤销上一个已选强化 &nbsp; "
-                          "<b>%s</b> 隐藏/显示全部面板" % (hk["augment"], hk["undo"], hk["hide"]), 12, DIM, wrap=True))
-        lay.addWidget(lab("游戏里调整面板：<b>%s</b> 放大 &nbsp; <b>%s</b> 缩小 &nbsp; <b>%s</b> 放左边 &nbsp; <b>%s</b> 放右边。"
-                          "面板会自动避开商店和强化卡片，位置/大小在不同电脑上自动适应。" % (
-                              hk["bigger"], hk["smaller"], hk["dock_left"], hk["dock_right"]), 12, DIM, wrap=True))
-        btns = QHBoxLayout()
-        for text, sig in (("预览效果", self.preview), ("面板换边", self.toggle_side), ("面板 −", None), ("面板 ＋", None),
-                          ("更新数据", self.refresh_data)):
+        outer.setSpacing(0)
+        sidebar = QWidget()
+        sidebar.setFixedWidth(176)
+        sidebar.setStyleSheet("background:#09151e;")
+        side = QVBoxLayout(sidebar)
+        side.setContentsMargins(8, 24, 8, 16)
+        side.addWidget(lab("Hex Helper", 17, GOLD, True))
+        side.addWidget(lab("海克斯大乱斗助手", 10, DIM))
+        self.navigation = QListWidget()
+        self.navigation.addItems([display_text(x) for x in ("首页", "选人参考", "出装推荐", "海克斯推荐", "赛后战报", "通用设置", "诊断与反馈", "关于")])
+        side.addWidget(self.navigation, 1)
+        side.addWidget(lab("v%s · 本地修改版" % webutil.VERSION, 10, DIM))
+        quit_button = QPushButton(display_text("退出程序"))
+        quit_button.clicked.connect(self.quit_requested.emit)
+        side.addWidget(quit_button)
+        outer.addWidget(sidebar)
+        self.stack = QStackedWidget()
+        outer.addWidget(self.stack, 1)
+        self.navigation.currentRowChanged.connect(self.stack.setCurrentIndex)
+        self.home_page = QWidget()
+        home_scroll = QScrollArea()
+        home_scroll.setWidgetResizable(True)
+        home_scroll.setFrameShape(QFrame.NoFrame)
+        home_scroll.setWidget(self.home_page)
+        self.stack.addWidget(home_scroll)
+        self.page_layouts = {}
+        subtitles = {
+            "选人参考": "比较当前英雄与板凳英雄的强度，按需展开推荐。",
+            "出装推荐": "选择显示样式、推荐套数与快捷键触发方式。",
+            "海克斯推荐": "强化选择时显示推荐，按英雄统计和已选强化计算。",
+            "赛后战报": "对局结束后展示表现，并保存战报图片。",
+            "通用设置": "管理各面板共用的显示方式与操作。",
+            "诊断与反馈": "查看数据与连接状态，排查运行问题。",
+            "关于": "版本、作者与使用许可。"}
+        for title, subtitle in subtitles.items():
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.NoFrame)
+            content = QWidget()
+            lay = QVBoxLayout(content)
+            lay.setContentsMargins(28, 26, 28, 24)
+            lay.setSpacing(14)
+            lay.setAlignment(Qt.AlignTop)
+            lay.addWidget(lab(title, 23, TXT, True))
+            lay.addWidget(lab(subtitle, 12, DIM, wrap=True))
+            scroll.setWidget(content)
+            self.stack.addWidget(scroll)
+            self.page_layouts[title] = lay
+        self.preview_buttons = {}
+        def preview_row(page, entries):
+            row = QHBoxLayout()
+            for key, title in entries:
+                b = QPushButton(display_text(title))
+                b.clicked.connect(lambda checked=False, k=key: self.preview_requested.emit(k))
+                row.addWidget(b)
+                self.preview_buttons.setdefault(key, b)
+            self.page_layouts[page].addLayout(row)
+        preview_row("选人参考", (("champ", "预览选人参考"),))
+        preview_row("出装推荐", (("shop", "预览出装推荐"),))
+        preview_row("海克斯推荐", (("offer3", "预览三选一"), ("offer4", "预览四选一"), ("overview", "预览强化速查")))
+        preview_row("赛后战报", (("report", "预览战报"),))
+        self.option_checks = {}
+        self.shortcut_editors = {}
+        self.shortcut_messages = []
+        self._saved_hotkeys = dict(hotkeys)
+        def option(page, key, text):
+            check = QCheckBox(display_text(text))
+            check.setChecked(bool(settings[key]))
+            check.toggled.connect(lambda value, k=key: self.setting_changed.emit(k, value))
+            self.page_layouts[page].addWidget(check)
+            self.option_checks[key] = check
+        def note(page, text):
+            self.page_layouts[page].addWidget(lab(text, 11, DIM, wrap=True))
+        def button(page, text, callback):
             b = QPushButton(display_text(text))
-            if text == "面板 −":
-                b.clicked.connect(lambda: self.scale_changed.emit(-0.1))
-            elif text == "面板 ＋":
-                b.clicked.connect(lambda: self.scale_changed.emit(0.1))
+            b.clicked.connect(callback)
+            self.page_layouts[page].addWidget(b)
+        def shortcuts(page, entries):
+            lay = self.page_layouts[page]
+            lay.addWidget(section_title(Ctx0, "快捷键"))
+            for key, title in entries:
+                row = QHBoxLayout()
+                row.addWidget(lab(title, 12, TXT), 1)
+                edit = QKeySequenceEdit(QKeySequence(hotkeys[key]))
+                edit.setMaximumSequenceLength(1)
+                edit.setFinishingKeyCombinations([])
+                row.addWidget(edit)
+                lay.addLayout(row)
+                self.shortcut_editors[key] = edit
+            label = lab("录入后点击保存；会检查所有功能之间的按键冲突。", 11, DIM, wrap=True)
+            self.shortcut_messages.append(label)
+            lay.addWidget(label)
+            row = QHBoxLayout()
+            for text, callback in (("保存快捷键", self.save_shortcuts), ("恢复全部默认快捷键", self.reset_shortcuts)):
+                b = QPushButton(display_text(text))
+                b.clicked.connect(callback)
+                row.addWidget(b)
+            lay.addLayout(row)
+        option("选人参考", "show_champ_select", "显示选人参考")
+        option("选人参考", "include_teammates", "同时显示队友英雄")
+        lay = self.page_layouts["选人参考"]
+        lay.addWidget(section_title(Ctx0, "推荐展开方式"))
+        self.champ_expand_group = QButtonGroup(self)
+        self.champ_expand_group.setExclusive(True)
+        self.champ_single_button = QPushButton(display_text("一次仅展开一个"))
+        self.champ_all_button = QPushButton(display_text("全部展开"))
+        row = QHBoxLayout()
+        for button_ in (self.champ_single_button, self.champ_all_button):
+            button_.setCheckable(True)
+            button_.setStyleSheet("QPushButton{padding:9px 18px;}QPushButton:checked{background:#e6c068;color:#101c24;border-color:#e6c068;font-weight:bold;}")
+            self.champ_expand_group.addButton(button_)
+            row.addWidget(button_)
+        all_expanded = settings["champ_expand_mode"] == "all"
+        self.champ_single_button.setChecked(not all_expanded)
+        self.champ_all_button.setChecked(all_expanded)
+        self.champ_single_button.clicked.connect(lambda: self.setting_changed.emit("champ_expand_mode", "single"))
+        self.champ_all_button.clicked.connect(lambda: self.setting_changed.emit("champ_expand_mode", "all"))
+        lay.addLayout(row)
+        note("选人参考", "当前英雄固定置顶，其他英雄按强度排序。<br>一次仅展开一个：点击英雄查看推荐，展开其他英雄时自动收起上一个。<br>全部展开：直接显示所有英雄的装备和强化推荐，可滚动查看。")
+        option("出装推荐", "show_shop_panel", "启用出装推荐")
+        lay = self.page_layouts["出装推荐"]
+        lay.addWidget(section_title(Ctx0, "显示版本"))
+        self.shop_mode_combo = QComboBox()
+        self.shop_mode_combo.addItem(display_text("简洁版"), "simple")
+        self.shop_mode_combo.addItem(display_text("详细版"), "original")
+        self.shop_mode_combo.setCurrentIndex(1 if settings["shop_display_mode"] == "original" else 0)
+        lay.addWidget(self.shop_mode_combo)
+        self.shop_mode_title = lab("", 13, GOLD, True)
+        lay.addWidget(self.shop_mode_title)
+        row = QHBoxLayout()
+        row.addWidget(lab("推荐核心出装数量", 12, TXT), 1)
+        self.shop_count_combo = QComboBox()
+        self.shop_count_combo.addItem(display_text("3 套"), 3)
+        self.shop_count_combo.addItem(display_text("1 套"), 1)
+        row.addWidget(self.shop_count_combo)
+        lay.addLayout(row)
+        self.shop_purchase_check = QCheckBox(display_text("显示购买状态（已拥有、可购买、金币与差价）"))
+        lay.addWidget(self.shop_purchase_check)
+        note("出装推荐", "两种显示版本分别保存套数与购买状态。装备和金币由实际对局自动读取。")
+        shop_preferences = {"shop_" + mode + "_" + key: settings["shop_" + mode + "_" + key]
+                            for mode in ("simple", "original") for key in ("build_count", "purchase_status")}
+        def load_shop_options():
+            mode = self.shop_mode_combo.currentData()
+            self.shop_mode_title.setText(display_text(("简洁版" if mode == "simple" else "详细版") + "的显示设置"))
+            self.shop_count_combo.blockSignals(True)
+            self.shop_purchase_check.blockSignals(True)
+            self.shop_count_combo.setCurrentIndex(self.shop_count_combo.findData(1 if shop_preferences["shop_" + mode + "_build_count"] == 1 else 3))
+            self.shop_purchase_check.setChecked(bool(shop_preferences["shop_" + mode + "_purchase_status"]))
+            self.shop_count_combo.blockSignals(False)
+            self.shop_purchase_check.blockSignals(False)
+        def change_shop_mode(index):
+            load_shop_options()
+            self.setting_changed.emit("shop_display_mode", self.shop_mode_combo.currentData())
+        def change_shop_option(key, value):
+            setting = "shop_" + self.shop_mode_combo.currentData() + "_" + key
+            shop_preferences[setting] = value
+            self.setting_changed.emit(setting, value)
+        load_shop_options()
+        self.shop_mode_combo.currentIndexChanged.connect(change_shop_mode)
+        self.shop_count_combo.currentIndexChanged.connect(lambda i: change_shop_option("build_count", self.shop_count_combo.itemData(i)))
+        self.shop_purchase_check.toggled.connect(lambda value: change_shop_option("purchase_status", value))
+        option("出装推荐", "import_item_set", "选人时将推荐配装导入客户端")
+        preview_row("出装推荐", (("itemset", "预览配装导入内容"),))
+        note("出装推荐", "导入仅更新 Hex Helper 创建的配装页。默认 Tab 会同时打开游戏记分板，可在下方更换显示键。")
+        lay = self.page_layouts["出装推荐"]
+        lay.addWidget(section_title(Ctx0, "快捷键触发方式"))
+        row = QHBoxLayout()
+        self.shop_trigger_group = QButtonGroup(self)
+        self.shop_trigger_group.setExclusive(True)
+        self.shop_hold_button = QPushButton(display_text("按住显示"))
+        self.shop_press_button = QPushButton(display_text("按一下显示"))
+        for b in (self.shop_hold_button, self.shop_press_button):
+            b.setCheckable(True)
+            b.setStyleSheet("QPushButton{padding:9px 18px;}QPushButton:checked{background:#e6c068;color:#101c24;border-color:#e6c068;font-weight:bold;}")
+            self.shop_trigger_group.addButton(b)
+            row.addWidget(b)
+        press = settings["shop_trigger_mode"] == "press"
+        self.shop_press_button.setChecked(press)
+        self.shop_hold_button.setChecked(not press)
+        lay.addLayout(row)
+        row = QHBoxLayout()
+        self.shop_timeout_label = lab("自动隐藏时间", 12, TXT)
+        row.addWidget(self.shop_timeout_label, 1)
+        self.shop_timeout_spin = QSpinBox()
+        self.shop_timeout_spin.setStyleSheet("QSpinBox:disabled{color:#52616a;background:#101b23;border-color:#20313b;}"
+                                            "QSpinBox::up-button:disabled,QSpinBox::down-button:disabled{background:#101b23;}")
+        self.shop_timeout_spin.setRange(1, 60)
+        self.shop_timeout_spin.setSuffix(display_text(" 秒"))
+        self.shop_timeout_spin.setValue(int(settings["shop_auto_hide_secs"]))
+        self.shop_timeout_spin.setEnabled(press)
+        self.shop_timeout_label.setEnabled(press)
+        self.shop_timeout_label.setStyleSheet("color:%s;" % (TXT if press else "#52616a"))
+        row.addWidget(self.shop_timeout_spin)
+        lay.addLayout(row)
+        def choose_trigger(mode):
+            self.shop_timeout_spin.setEnabled(mode == "press")
+            self.shop_timeout_label.setEnabled(mode == "press")
+            self.shop_timeout_label.setStyleSheet("color:%s;" % (TXT if mode == "press" else "#52616a"))
+            self.setting_changed.emit("shop_trigger_mode", mode)
+        self.shop_hold_button.clicked.connect(lambda: choose_trigger("hold"))
+        self.shop_press_button.clicked.connect(lambda: choose_trigger("press"))
+        self.shop_timeout_spin.valueChanged.connect(lambda value: self.setting_changed.emit("shop_auto_hide_secs", value))
+        note("出装推荐", "按住显示：松开即隐藏。按一下显示：到时自动隐藏，再按一次重新计时。解锁时保持显示，锁定后恢复所选方式。")
+        shortcuts("出装推荐", (("shop", "出装显示快捷键"),))
+        note("出装推荐", "点击面板右上角“解锁”后，面板持续显示，可拖动整个面板；再次锁定后恢复所选快捷键方式。")
+        button("出装推荐", "重置出装面板位置", lambda: self.setting_changed.emit("equipment_position", None))
+        option("海克斯推荐", "show_offer_panel", "显示强化推荐面板")
+        lay = self.page_layouts["海克斯推荐"]
+        lay.addWidget(section_title(Ctx0, "显示版本"))
+        self.offer_mode_combo = QComboBox()
+        self.offer_mode_combo.addItem(display_text("简洁版"), "simple")
+        self.offer_mode_combo.addItem(display_text("详细版"), "detailed")
+        self.offer_mode_combo.setCurrentIndex(1 if settings["offer_display_mode"] == "detailed" else 0)
+        self.offer_mode_combo.currentIndexChanged.connect(lambda index: self.setting_changed.emit("offer_display_mode", self.offer_mode_combo.itemData(index)))
+        lay.addWidget(self.offer_mode_combo)
+        note("海克斯推荐", "简洁版使用分层卡片；详细版提供评分拆解和说明。")
+        option("海克斯推荐", "aug_notes", "显示套路、联动与配套出装说明")
+        lay = self.page_layouts["海克斯推荐"]
+        for key, title, low, high, step, suffix in (("offer_scale", "推荐面板大小", 60, 180, 10, "%"), ("offer_panel_secs", "自动收起时间", 0, 180, 5, " 秒")):
+            row = QHBoxLayout()
+            row.addWidget(lab(title, 12, TXT), 1)
+            spin = QSpinBox()
+            spin.setRange(low, high)
+            spin.setSingleStep(step)
+            spin.setSuffix(suffix)
+            spin.setValue(round(settings[key] * 100) if key == "offer_scale" else int(settings[key]))
+            if key == "offer_scale":
+                self.offer_zoom = spin
+                spin.valueChanged.connect(lambda value: self.setting_changed.emit("offer_scale", value / 100))
             else:
-                b.clicked.connect(sig.emit)
-            btns.addWidget(b)
-        lay.addLayout(btns)
-        lay.addWidget(section_title(Ctx0, "显示与功能"))
-        self.add_options(lay, settings)
+                spin.setSpecialValueText(display_text("持续显示"))
+                spin.valueChanged.connect(lambda value: self.setting_changed.emit("offer_panel_secs", value))
+            row.addWidget(spin)
+            lay.addLayout(row)
+        shortcuts("海克斯推荐", (("augment", "强化速查"), ("undo", "撤销上次强化记录")))
+        note("海克斯推荐", "综合分＝单项基础分＋组合加分＋关键词联动分，不是预测胜率。完整组合胜率是历史统计，不代表当前选项的获胜概率。")
+        option("赛后战报", "post_game_report", "对局结束后显示并保存战报")
+        note("赛后战报", "客户端提供结算数据后，展示参团、伤害、承伤和治疗等表现。")
+        report_dir = os.path.join(config.DATA_DIR, "reports")
+        note("赛后战报", "保存位置：" + esc(report_dir))
+        def open_reports():
+            os.makedirs(report_dir, exist_ok=True)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(report_dir))
+        button("赛后战报", "打开战报文件夹", open_reports)
+        lay = self.page_layouts["通用设置"]
+        button("通用设置", "面板换边", self.toggle_side.emit)
+        row = QHBoxLayout()
+        for text, delta in (("面板缩小", -0.1), ("面板放大", 0.1)):
+            b = QPushButton(display_text(text))
+            b.clicked.connect(lambda checked=False, value=delta: self.scale_changed.emit(value))
+            row.addWidget(b)
+        lay.addLayout(row)
+        shortcuts("通用设置", (("hide", "隐藏／显示全部面板"), ("bigger", "放大面板"), ("smaller", "缩小面板"), ("dock_left", "面板放左边"), ("dock_right", "面板放右边")))
+        self.shortcut_message = self.shortcut_messages[0]
+        lay = self.page_layouts["诊断与反馈"]
+        self.rows = {}
+        for key, title in (("data", "数据"), ("client", "客户端"), ("game", "游戏"), ("shop", "出装显示"), ("ocr", "海克斯识别")):
+            row = QHBoxLayout()
+            row.addWidget(lab(title, 12, DIM, width=84))
+            label = lab("等待检测…", 12, TXT, wrap=True)
+            self.rows[key] = label
+            row.addWidget(label, 1)
+            lay.addLayout(row)
+        button("诊断与反馈", "刷新推荐数据", self.refresh_data.emit)
         lay.addWidget(section_title(Ctx0, "环境自检"))
         self.check_box = QVBoxLayout()
-        self.check_box.setSpacing(2)
-        lay.addLayout(self.check_box)
         self.check_box.addWidget(lab("正在自检…", 12, DIM))
-        cb = QHBoxLayout()
-        for text, sig in (("重新自检", self.run_check), ("导出诊断文件", self.export_diag),
-                          ("反馈问题", self.report_bug)):
+        lay.addLayout(self.check_box)
+        row = QHBoxLayout()
+        for text, callback in (("重新自检", self.run_check.emit), ("导出诊断", self.export_diag.emit), ("反馈问题", self.report_bug.emit)):
             b = QPushButton(display_text(text))
-            b.clicked.connect(sig.emit)
-            cb.addWidget(b)
-        cb.addStretch()
-        lay.addLayout(cb)
+            b.clicked.connect(callback)
+            row.addWidget(b)
+        lay.addLayout(row)
+        lay.addWidget(section_title(Ctx0, "运行日志"))
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(300)
-        self.log.setFixedHeight(100)
+        self.log.setMinimumHeight(150)
         lay.addWidget(self.log)
-        row = QHBoxLayout()
-        b = QPushButton(display_text("退出程序"))
-        b.clicked.connect(self.quit_requested.emit)
-        row.addStretch()
-        row.addWidget(b)
-        lay.addLayout(row)
+        note("关于", "Hex Helper %s · 本地修改版" % webutil.VERSION)
+        note("关于", "原作者：steampunk boy。当前本地版本包含界面与交互调整。")
+        about = lab("<a href='https://github.com/steampunkboy666/Hex-helper'>查看原项目 GitHub</a>", 12, GOLD)
+        about.setOpenExternalLinks(True)
+        self.page_layouts["关于"].addWidget(about)
+        note("关于", "许可 CC BY-NC-ND 4.0：可署名后非商业性原样分享，未经作者书面授权不得发布或分发修改版。")
+        self.update_lab = lab("", 12, GOLD, wrap=True)
+        self.update_lab.setOpenExternalLinks(True)
+        self.update_lab.hide()
+        self.page_layouts["关于"].addWidget(self.update_lab)
 
-    OPTIONS = (("show_champ_select", "选人推荐卡片"), ("show_shop_panel", "商店出装面板"),
-               ("show_offer_panel", "海克斯强化选择面板"), ("aug_notes", "强化写明套路和配套出装"),
-               ("post_game_report", "赛后战报（结算后弹出并存图）"), ("import_item_set", "选人时导入出装到客户端"))
+    def save_shortcuts(self):
+        bindings, seen = {}, set()
+        for key, editor in self.shortcut_editors.items():
+            sequence = editor.keySequence()
+            text = sequence.toString(QKeySequence.PortableText).upper()
+            codes = winfx.parse_hotkey(text)
+            if sequence.count() != 1 or not codes or len(set(codes)) != len(codes) or all(c in (0x10, 0x11, 0x12) for c in codes):
+                self._shortcut_feedback(display_text("快捷键无效：请使用字母、数字、F1–F24、Tab 或常用组合键。"))
+                return
+            identity = tuple(sorted(codes))
+            if any(set(identity) <= set(other) or set(other) <= set(identity) for other in seen):
+                self._shortcut_feedback(display_text("快捷键冲突，请避免相同按键或互相包含的组合键。"))
+                return
+            seen.add(identity)
+            bindings[key] = text
+        self._saved_hotkeys = bindings
+        self.setting_changed.emit("hotkeys", bindings)
+        self._shortcut_feedback(display_text("快捷键已保存，立即生效。"))
 
-    def add_options(self, lay, settings):
-        row = QHBoxLayout()
-        row.addWidget(lab("面板信息量", 13, DIM))
-        combo = QComboBox()
-        combo.addItem(display_text("标准：全部信息"), "standard")
-        combo.addItem(display_text("精简：只留最关键的几行"), "lite")
-        combo.setCurrentIndex(1 if settings["preset"] == "lite" else 0)
-        combo.setStyleSheet("QComboBox{background:#17303e;border:1px solid #2c4a5a;border-radius:6px;padding:4px 8px;}")
-        combo.currentIndexChanged.connect(lambda i: self.setting_changed.emit("preset", combo.itemData(i)))
-        row.addWidget(combo)
-        row.addStretch()
-        lay.addLayout(row)
-        zoom = QHBoxLayout()
-        zoom.addWidget(lab("强化推荐面板大小", 13, DIM))
-        self.offer_zoom = QSpinBox()
-        self.offer_zoom.setRange(60, 180)
-        self.offer_zoom.setSingleStep(10)
-        self.offer_zoom.setSuffix("%")
-        self.offer_zoom.setValue(round(settings["offer_scale"] * 100))
-        self.offer_zoom.setToolTip(display_text("空间不足时优先显示选项、排名和综合分"))
-        self.offer_zoom.valueChanged.connect(lambda value: self.setting_changed.emit("offer_scale", value / 100))
-        zoom.addWidget(self.offer_zoom)
-        zoom.addStretch()
-        lay.addLayout(zoom)
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(16)
-        grid.setVerticalSpacing(2)
-        for i, (key, text) in enumerate(self.OPTIONS):
-            cb = QCheckBox(display_text(text))
-            cb.setChecked(bool(settings[key]))
-            cb.toggled.connect(lambda v, k=key: self.setting_changed.emit(k, bool(v)))
-            grid.addWidget(cb, i // 2, i % 2)
-        lay.addLayout(grid)
-        lay.addWidget(lab("导入出装：写入客户端的装备推荐页，进游戏后在商店“推荐”里直接点买。只会增删本程序写入的那一页"
-                          "“Hex Helper · 英雄名”，你自己建的推荐页不受影响。战报图片保存在程序目录的 data/reports 文件夹。", 11, DIM,
-                          wrap=True))
+    def reset_shortcuts(self):
+        import config
+        for key, editor in self.shortcut_editors.items():
+            editor.setKeySequence(QKeySequence(config.DEFAULTS["hotkeys"][key]))
+        self.save_shortcuts()
 
     def set_checks(self, checks):
         while self.check_box.count():
@@ -1302,6 +1881,8 @@ class ControlWindow(QWidget):
                 esc(tag), GOLD, esc(url)))
             self.update_lab.show()
             return
+        self._status[key] = (text, ok)
+        self._refresh_home()
         col = {True: GREEN, False: RED, None: TXT}[ok]
         self.rows[key].setText("<span style='color:%s'>●</span> %s" % (col, esc(text)) if ok is not None else esc(text))
 
@@ -1310,7 +1891,7 @@ class ControlWindow(QWidget):
 
     def closeEvent(self, e):  # 关闭窗口只是收到托盘，程序继续运行
         e.ignore()
-        self.hide()
+        self.hide_to_tray()
 
 
 class Tray(QSystemTrayIcon):

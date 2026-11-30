@@ -95,9 +95,9 @@ class Helper(QObject):
         self.stop = threading.Event()
         self.pool = ThreadPoolExecutor(3)
         self._fetching = set()
+        self._load_lock = threading.Lock()
         self._preview_generation = 0
         self._preview_visible = False
-        self._load_lock = threading.Lock()
         self._item_set_for = None          # 本次选人已写入客户端出装的英雄
         self._report_for = None            # 已出过战报的对局 gameId
         self._report_busy = False
@@ -123,7 +123,10 @@ class Helper(QObject):
         self.tray.show()
         self.cs = ui.ChampSelectWindow(self.ctx)
         self.side = ui.SidePanel(ui.Ctx(self.data, self.loader, self.settings))  # 各窗口各自按分辨率缩放
+        self.side.equipment_lock_changed.connect(self.on_equipment_lock_changed)
         self.toast = Toast()
+        from feature_previews import FeaturePreviews
+        self.previews = FeaturePreviews(self)
         # 信号
         b = self.bus
         b.phase.connect(self.on_phase)
@@ -143,6 +146,7 @@ class Helper(QObject):
         c.toggle_side.connect(self.toggle_side)
         c.scale_changed.connect(self.change_scale)
         c.preview.connect(self.preview)
+        c.preview_requested.connect(self.preview_feature)
         c.refresh_data.connect(lambda: self.load_data(force=True))
         c.quit_requested.connect(self.quit)
         c.run_check.connect(self.run_selfcheck)
@@ -310,7 +314,7 @@ class Helper(QObject):
                     if sess:
                         aram = self.settings["any_mode"] or sess.get("benchEnabled") or queue_id in ARAM_QUEUES \
                             or sess.get("benchChampions")
-                        cands = candidates(sess, include_team) if aram else []
+                        cands = candidates(sess, self.settings["include_teammates"]) if aram else []
                         if cands and cands != last:
                             last = cands
                             self.bus.cards.emit(cands)  # 先显示卡片（榜单数据已在本地），详情在后台并发获取
@@ -334,18 +338,51 @@ class Helper(QObject):
             # 对局中只需要偶尔看一眼阶段；选人阶段才需要 1 秒一次
             self.stop.wait(1 if phase in ("ChampSelect", "Lobby", "Matchmaking", "ReadyCheck") or self.live is None else 5)
 
+    def on_equipment_lock_changed(self):
+        if self.side.equipment_locked and self.settings["shop_trigger_mode"] == "press":
+            self._shop_until = time.monotonic() + max(1, int(self.settings["shop_auto_hide_secs"]))
+        else:
+            self._shop_until = 0.0
+        self._sig = None
+        self.refresh()
+
     def change_setting(self, key, val):
         """控制台里改了显示/功能开关：保存并立即重画。"""
         self.settings.set(key, val)
+        self.control.refresh_home_settings(self.settings)
+        if key in ("hotkeys", "shop_trigger_mode"):
+            self._shop_until = 0.0
+            self.set_shop(False, "按住快捷键")
+        if key == "shop_auto_hide_secs" and getattr(self, "_shop_until", 0) > time.monotonic():
+            self._shop_until = time.monotonic() + max(1, int(val))
+        if key in ("shop_trigger_mode", "shop_auto_hide_secs"):
+            self.refresh_shop_status()
+        if key == "hotkeys":
+            self.hk = {k: winfx.parse_hotkey(v) for k, v in val.items()}
+            self.prev_keys = {}
+            self.set_shop(False, "按住快捷键")
+            self.refresh_shop_status()
+        if key == "offer_panel_secs" and self.offer:
+            self._offer_gen = getattr(self, "_offer_gen", 0) + 1
+            self.offer_hidden = False
+            if int(val) > 0:
+                gen = self._offer_gen
+                QTimer.singleShot(int(val) * 1000, lambda: self.hide_offer_panel(gen))
+        if key == "champ_expand_mode":
+            self.cs.details_expanded = False
+            self.cs.expanded_hero = None
         if key == "import_item_set" and not val:
             self._item_set_for = None
         self.log("设置已保存：%s = %s" % (key, val))
         self._sig = None
-        if key == "offer_scale" and self._preview_visible and self.side.isVisible():
+        if key.startswith("shop_") and self._preview_visible and self.side.isVisible() and self.side._mode == "shop":
             self.side._last()
-        if key in ("preset", "aug_notes", "show_champ_select") and self.cs.isVisible():
+        if key in ("offer_scale", "offer_display_mode", "aug_notes") and self._preview_visible and self.side.isVisible() and self.side._mode in ("offer", "ov"):
+            self.side._last()
+        if key in ("preset", "aug_notes", "show_champ_select", "champ_expand_mode") and self.cs.isVisible():
             self.cs.render()
         self.refresh()
+        self.previews.refresh(key)
 
     def make_report(self, lcu):
         """对局结束：读赛后统计，算大腿分，交给界面画战报。客户端刚进结算页时数据可能还没准备好，重试几次。"""
@@ -448,6 +485,7 @@ class Helper(QObject):
                     self.cs.render()
                 self._sig = None
                 self.refresh()
+                self.previews.refresh("data")
             QTimer.singleShot(300, go)
 
     # ------------------------------------------------------------ 对局实时数据
@@ -571,52 +609,9 @@ class Helper(QObject):
                 # 0.7 / 1.8 / 3.5 秒后各看一次结果（选择后卡片有一段消失动画，看一次不一定准）
                 rescans = [now + 0.7, now + 1.8, now + 3.5]
             rescan_at = rescans[0] if rescans else 0.0
-            # 关闭需要连续两次有效截图。只有商店键或 HUD 金币点击允许重新打开。
-            revision = self.shop_revision
-            watching = self.shop_state and not self.shop_manual
-            wants_open = not self.shop_state and (ev == ("shop_key", revision) or (
-                ev == "click" and not cur and now - gone_t > 3 and self.gold_zone(rect, self.last_click)))
-            if shop_watch.ready(now, revision, watching, click=ev == "click", open_request=wants_open):
-                extent = self.settings["shop_extent"].get("%dx%d" % (rect[2], rect[3]))
-                score = sensor.score(rect, extent)
-                verdict = shop_watch.observe(now, score, watching)
-                if verdict is not None:
-                    self.bus.shop_scan.emit(revision, "画面确认%s（底色 %.2f）" % (
-                        "打开" if verdict else "关闭", score), verdict)
-            # ---------------- 商店面板的位置（不同机器上商店位置/大小不同，所以从画面里量，不写死）
-            #  打开后 0.5 秒：用“底色法”量一次，之后每 3 秒复查（商店被拖动也能跟上）；
-            #  关闭后 0.55 秒：把“开着时的图”和“关了以后的图”对比，面板出现的位置两侧都能量准，并记到设置里下次直接用。
-            if self.shop_state != shop_prev:
-                shop_prev = self.shop_state
-                if shop_prev:
-                    # 已记住这个分辨率下的商店位置、而且这局已经复查过一次：不再截图（截全屏会让游戏掉帧）
-                    known = self.settings["shop_extent"].get("%dx%d" % (rect[2], rect[3]))
-                    if known and measured_game == self.game_no:
-                        shop_due, open_frame, close_due = 0.0, None, 0.0
-                    else:
-                        shop_due, open_frame, close_due = now + 0.5, None, 0.0
-                else:
-                    shop_due, close_due = 0.0, (now + 0.55 if open_frame is not None else 0.0)
-            try:
-                if self.shop_state and shop_due and now >= shop_due:
-                    shop_due = 0.0                # 只在打开后量一次（以前每 3 秒一次）
-                    fr, mask = self.small_frame(rect)
-                    open_frame = (fr, mask)
-                    ext = layout.shop_extent_array(fr[:, :, 0], fr[:, :, 1], fr[:, :, 2])
-                    if ext and any(v is not None for v in ext[:2]):   # 没量到就沿用已知位置，面板不跳动
-                        self.bus.layout.emit("shop", layout.widen(ext), False)
-                elif close_due and now >= close_due:
-                    close_due = 0.0
-                    fr, _ = self.small_frame(rect, open_frame[1])
-                    ext = layout.shop_extent_diff(open_frame[0], fr)
-                    open_frame = None
-                    if ext and None not in ext[:2]:
-                        measured_game = self.game_no
-                        self.bus.layout.emit("shop", layout.widen(ext), True)
-            except Exception:  # noqa: BLE001
-                self.log("测量商店位置出错：\n%s" % traceback.format_exc())
-                open_frame, close_due = None, 0.0
-            if not (self.ocr.ready and self.settings["augment_ocr"]) or watching:
+            # Equipment visibility is controlled only by the held shortcut.
+            # Do not interpret scoreboard pixels as an open/closed shop.
+            if not (self.ocr.ready and self.settings["augment_ocr"]) or self.shop_state:
                 continue
             snap = self.live
             if snap is None:
@@ -720,6 +715,8 @@ class Helper(QObject):
 
     # ------------------------------------------------------------ 状态更新（主线程）
     def set_shop(self, state, why=""):
+        if why not in ("按住快捷键", "出装快捷键"):
+            return
         self.shop_revision += 1
         self.shop_manual = state and why == "手动"
         if state != self.shop_state:
@@ -753,11 +750,13 @@ class Helper(QObject):
 
     def on_phase(self, phase):
         if phase in ("ChampSelect", "InProgress"):
+            self.previews.stop()
             self._preview_generation += 1
             self._preview_visible = False
         self.phase = phase
         if phase == "ChampSelect":
             self.cs.dismissed = False
+            self.cs.details_expanded = False
             self.chosen.clear()
             if self.args.demo:
                 self.demo_t0 = None
@@ -807,6 +806,8 @@ class Helper(QObject):
 
     def on_live(self, snap):
         was = self.live
+        if snap is not None:
+            self.previews.stop()
         if snap and snap.get("mode") in NON_ARAM_MODES and not self.settings["any_mode"]:
             self.bus.status.emit("game", "当前对局不是大乱斗（%s），面板不显示" % snap["mode"], None)
             snap = None
@@ -898,6 +899,8 @@ class Helper(QObject):
             self._sig = None
             self.refresh()
 
+
+
     def record_choice(self):
         """三选一消失：用消失前最后一次鼠标点击的位置判断选了哪一个。"""
         lc = self.last_click
@@ -953,7 +956,12 @@ class Helper(QObject):
             self._sig = None
             return
         hid, snap = self.hero_id, self.live
-        if self.offer and getattr(self, "offer_hidden", False) and not self.overview_manual:
+        if (self.shop_state or not self.side.equipment_locked) and self.settings["show_shop_panel"]:
+            sig = ("shop", hid, tuple(snap["items"]), int(snap["gold"]) // 100)
+            if sig != self._sig:
+                self._sig = sig
+                self.side.show_shop(hid, snap["items"], int(snap["gold"]), rect)
+        elif self.offer and getattr(self, "offer_hidden", False) and not self.overview_manual:
             self._sig = None
             self.side.dismiss()
         elif self.offer and not self.settings["show_offer_panel"] and not self.overview_manual:
@@ -970,11 +978,6 @@ class Helper(QObject):
             if sig != self._sig:
                 self._sig = sig
                 self.side.show_overview(hid, rect)
-        elif self.shop_state and self.settings["show_shop_panel"]:
-            sig = ("shop", hid, tuple(snap["items"]), int(snap["gold"]) // 100)  # 金币每涨 100 才重画，面板不会一直闪
-            if sig != self._sig:
-                self._sig = sig
-                self.side.show_shop(hid, snap["items"], int(snap["gold"]), rect)
         else:
             self._sig = None
             self.side.dismiss()
@@ -987,10 +990,24 @@ class Helper(QObject):
             winfx.key_down(self.vk_enter))
         edge = {k for k, v in down.items() if v and not self.prev_keys.get(k)}
         self.prev_keys = down
+        active = ((self.args.demo or winfx.foreground_is_game()) and self.live is not None
+                  and not self.control.settings_window.isActiveWindow())
+        allowed = active and not self.hidden_all and self.settings["show_shop_panel"] and not self.chatting
+        if not allowed:
+            self._shop_until = 0.0
+        if self.settings["shop_trigger_mode"] == "press":
+            now = time.monotonic()
+            if allowed and "shop" in edge:
+                self._shop_until = now + max(1, int(self.settings["shop_auto_hide_secs"]))
+            requested = now < getattr(self, "_shop_until", 0.0)
+        else:
+            requested = down.get("shop", False)
+        visible = allowed and (requested or not self.side.equipment_locked)
+        self.set_shop(bool(visible), "出装快捷键")
+        if not active:
+            return
         if not edge:
             return
-        if "shop" in edge:
-            self.set_shop(not self.shop_state, "手动")
         if "augment" in edge:
             self.overview_manual = not self.overview_manual
             self._sig = None
@@ -1028,9 +1045,6 @@ class Helper(QObject):
         if (self.args.demo or winfx.foreground_is_game()) and self.live is not None:
             if "_enter" in edge:
                 self.chatting = not self.chatting   # 回车打开/发送聊天
-            if "_p" in edge and not any(k in edge for k in self.hk) and not self.chatting:
-                self.set_shop(not self.shop_state, "%s 键" % self.settings["shop_key"])
-                self.vq.put(("shop_key", self.shop_revision))
             if "_esc" in edge:
                 self.chatting = False
                 self.set_shop(False, "Esc")
@@ -1046,9 +1060,9 @@ class Helper(QObject):
         QTimer.singleShot(0, lambda: self.toast.say(text, rect, 5000))
 
     def refresh_shop_status(self):
-        self.bus.status.emit("shop", "按 %s 或用鼠标点金币打开商店时自动出现、关闭时消失（聊天打字时不算）；"
-                                     "没跟上时可用 %s 手动开关" % (
-                                         self.settings["shop_key"], self.settings["hotkeys"]["shop"]), True)
+        key = self.settings["hotkeys"]["shop"]
+        text = ("按一下 %s 显示出装，%d 秒后自动隐藏；再次按键重新计时" % (key, self.settings["shop_auto_hide_secs"])) if self.settings["shop_trigger_mode"] == "press" else "按住 %s 显示出装，松开隐藏" % key
+        self.bus.status.emit("shop", text + "；可在设置中更改", True)
 
     # ------------------------------------------------------------ 环境自检
     def run_selfcheck(self):
@@ -1088,6 +1102,7 @@ class Helper(QObject):
         self.settings.set("dock_side", "left" if self.settings["dock_side"] == "right" else "right")
         self._sig = None
         self.refresh()
+        self.previews.refresh("dock_side")
 
     def change_scale(self, delta):
         v = round(min(1.6, max(0.8, float(self.settings["ui_scale"]) + delta)), 2)
@@ -1098,61 +1113,14 @@ class Helper(QObject):
         if self.cs.isVisible():
             self.cs.render()
         self.refresh()
+        self.previews.refresh("ui_scale")
 
     def preview(self):
-        """不开游戏也能看到对局内面板的样子：依次展示商店面板和海克斯面板。"""
-        summary = self.data.meta.get("summary")
-        if not summary:
-            self.log("英雄数据尚未就绪，加载完成后即可预览")
-            return
-        if self.live or self.phase in ("ChampSelect", "InProgress"):
-            self.log("请在对局外预览，当前继续显示实战推荐")
-            return
-        hid = min(summary, key=lambda k: summary[k]["rank"])
-        self._preview_generation += 1
-        generation = self._preview_generation
-        game = self.game_no
-        rect = winfx.screen_rect()
+        """兼容旧入口，只打开出装预览。"""
+        self.preview_feature("shop")
 
-        def active():
-            return generation == self._preview_generation and game == self.game_no and not self.hidden_all and not self.stop.is_set()
-
-        def prep():
-            self.data.ensure_detail(hid, offline=True) or self.data.ensure_detail(hid)
-            QTimer.singleShot(0, self, show_shop)
-
-        def show_shop():
-            if not active():
-                return
-            builds = self.data.builds(hid, 1)
-            items = builds[0]["items"] if builds else []
-            owned = [items[0]["itemId"]] if items else []
-            self._preview_visible = True
-            self.side.show_shop(hid, owned, 2200, rect)
-            QTimer.singleShot(6000, self, show_offer)
-
-        def finish():
-            if active():
-                self._preview_visible = False
-                self.side.dismiss()
-                self._sig = None
-                self.refresh()
-
-        def show_offer():
-            if not active():
-                return
-            det = self.data.detail_cached(hid) or {}
-            by_rarity = det.get("allAugmentsByRarity", {})
-            rows = max(by_rarity.values(), key=len, default=[])
-            ids = [row["augmentId"] for row in rows[:3]]
-            if len(ids) < 3:
-                self.log("该英雄的强化样本不足，已结束预览")
-                finish()
-                return
-            self.side.show_offer(hid, advisor.evaluate_offer(self.data, hid, ids, []), rect)
-            QTimer.singleShot(8000, self, finish)
-
-        self.pool.submit(self._guard(prep))
+    def preview_feature(self, kind):
+        self.previews.open(kind)
 
     # ------------------------------------------------------------ 演示流程（--demo）
     def demo_timeline(self):
@@ -1173,6 +1141,7 @@ class Helper(QObject):
             fn()
 
     def quit(self):
+        self.previews.stop()
         self.stop.set()
         self.ocr.stop()
         self.qapp.quit()
