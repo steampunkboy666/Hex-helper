@@ -95,9 +95,9 @@ class Helper(QObject):
         self.stop = threading.Event()
         self.pool = ThreadPoolExecutor(3)
         self._fetching = set()
-        self._load_lock = threading.Lock()
         self._preview_generation = 0
         self._preview_visible = False
+        self._load_lock = threading.Lock()
         self._item_set_for = None          # 本次选人已写入客户端出装的英雄
         self._report_for = None            # 已出过战报的对局 gameId
         self._report_busy = False
@@ -898,8 +898,6 @@ class Helper(QObject):
             self.log("强化推荐面板已自动收起（Ctrl+Alt+A 可再调出）")
             self._sig = None
             self.refresh()
-
-
 
     def record_choice(self):
         """三选一消失：用消失前最后一次鼠标点击的位置判断选了哪一个。"""
