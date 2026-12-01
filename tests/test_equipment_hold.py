@@ -17,8 +17,23 @@ def poll(held,fg=True):
         h.poll_keys()
 poll(True); assert h.shop_state
 h.on_shop_scan(h.shop_revision,"old scan",False); assert h.shop_state
-h.on_shop_verdict("demo",False); assert h.shop_state
+h.on_shop_verdict("demo",False); assert not h.shop_state
+h.on_shop_verdict("演示",True)
+with patch.object(h.control,"isActiveWindow",return_value=True):poll(False); assert h.shop_state
+h.on_shop_verdict("演示",False); poll(False); assert not h.shop_state
 poll(False); assert not h.shop_state
+h.settings.v['shop_trigger_mode']='press'
+poll(True);assert h.shop_state
+with patch('winfx.hotkey_down',return_value=False),patch('winfx.key_down',side_effect=lambda code:code==h.vk_esc),patch('winfx.key_hit',return_value=False):h.poll_keys()
+assert not h.shop_state
+poll(False);assert not h.shop_state
+h.settings.v['shop_trigger_mode']='hold'
+poll(True);assert h.shop_state
+with patch('winfx.hotkey_down',side_effect=lambda codes:codes==h.hk['shop']),patch('winfx.key_down',side_effect=lambda code:code==h.vk_esc),patch('winfx.key_hit',return_value=False):h.poll_keys()
+assert not h.shop_state
+poll(True);assert not h.shop_state
+poll(False);poll(True);assert h.shop_state
+poll(False)
 h.side.equipment_locked=False; poll(False); assert h.shop_state
 h.side.equipment_locked=True; poll(False); assert not h.shop_state
 poll(True); assert h.shop_state

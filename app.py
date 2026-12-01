@@ -349,6 +349,9 @@ class Helper(QObject):
     def change_setting(self, key, val):
         """控制台里改了显示/功能开关：保存并立即重画。"""
         self.settings.set(key, val)
+        if key == "overlay_safe":
+            self.side.set_safe_mode(val)
+            self.previews.panel.set_safe_mode(val)
         self.control.refresh_home_settings(self.settings)
         if key in ("hotkeys", "shop_trigger_mode"):
             self._shop_until = 0.0
@@ -714,9 +717,19 @@ class Helper(QObject):
                     self.bus.offer.emit(None)
 
     # ------------------------------------------------------------ 状态更新（主线程）
-    def set_shop(self, state, why=""):
-        if why not in ("按住快捷键", "出装快捷键"):
-            return
+    def set_shop(self, state, why="", *, source="shortcut"):
+        if source == "vision":
+            return  # 出装显隐由快捷键控制，忽略旧画面识别结果
+        if source == "demo":
+            if not self.args.demo:
+                return
+            self._shop_demo_override = bool(state)
+        if source == "escape":
+            self._shop_until = 0.0
+            self._shop_demo_override = False
+            self._shop_escape_suppressed = True
+            if self.side._mode == "shop":
+                self.side.dismiss()  # 同时结束解锁固定显示，避免下一次轮询立即重开
         self.shop_revision += 1
         self.shop_manual = state and why == "手动"
         if state != self.shop_state:
@@ -742,11 +755,11 @@ class Helper(QObject):
 
     def on_shop_verdict(self, why, state):
         """其他线程（演示流程）要求设置商店面板状态。"""
-        self.set_shop(state, why)
+        self.set_shop(state, why, source="demo" if why in ("演示", "demo") else "vision")
 
     def on_shop_scan(self, revision, why, state):
         if revision == self.shop_revision and self.live is not None and winfx.foreground_is_game():
-            self.set_shop(state, why)
+            self.set_shop(state, why, source="vision")
 
     def on_phase(self, phase):
         if phase in ("ChampSelect", "InProgress"):
@@ -1000,7 +1013,12 @@ class Helper(QObject):
             requested = now < getattr(self, "_shop_until", 0.0)
         else:
             requested = down.get("shop", False)
-        visible = allowed and (requested or not self.side.equipment_locked)
+        if not down.get("shop", False):
+            self._shop_escape_suppressed = False
+        demo_visible = (self.args.demo and getattr(self, "_shop_demo_override", False)
+                        and self.live is not None and not self.hidden_all and self.settings["show_shop_panel"])
+        visible = not getattr(self, "_shop_escape_suppressed", False) and (demo_visible or
+                    (allowed and (requested or not self.side.equipment_locked)))
         self.set_shop(bool(visible), "出装快捷键")
         if not active:
             return
@@ -1045,7 +1063,7 @@ class Helper(QObject):
                 self.chatting = not self.chatting   # 回车打开/发送聊天
             if "_esc" in edge:
                 self.chatting = False
-                self.set_shop(False, "Esc")
+                self.set_shop(False, "Esc", source="escape")
             if "_lb" in edge:
                 x, y = winfx.cursor_pos()
                 self.last_click = (x, y, time.time())

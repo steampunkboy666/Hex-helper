@@ -69,7 +69,7 @@ class ShopTests(unittest.TestCase):
             app.Helper.on_shop_scan(helper, 2, "early capture", False)
             helper.set_shop.assert_not_called()
             app.Helper.on_shop_scan(helper, 3, "closed", False)
-        helper.set_shop.assert_called_once_with(False, "closed")
+        helper.set_shop.assert_called_once_with(False, "closed", source="vision")
 
 
 class OfferTests(unittest.TestCase):

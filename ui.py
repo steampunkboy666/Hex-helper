@@ -770,6 +770,24 @@ class SidePanel(QWidget):
         self._later.timeout.connect(self._present)
         ctx.loader.loaded.connect(lambda *_: self._later.start() if self.isVisible() else None)  # 图片陆续到达 → 合并重绘
 
+    def set_safe_mode(self, enabled):
+        """重建原生句柄以切换透明背景，保留锁定状态与已保存的位置。"""
+        enabled = bool(enabled)
+        if enabled == self.safe:
+            return
+        visible = self.isVisible()
+        self._later.stop()
+        self.lock_button.hide()
+        self.hide()
+        self.destroy()  # Qt 不保证已创建窗口直接切换透明属性；重新创建原生窗口
+        self.safe = enabled
+        self.setAttribute(Qt.WA_TranslucentBackground, not enabled)
+        self.setAttribute(Qt.WA_NoSystemBackground, not enabled)
+        self._styled = False
+        self._digest = self._pm = None
+        if visible and self._last:
+            self._last()
+
     def _equipment_input(self):
         transparent = self._mode != "shop" or self.equipment_locked
         if bool(self.windowFlags() & Qt.WindowTransparentForInput) != transparent:
@@ -1788,6 +1806,8 @@ class ControlWindow(QWidget):
             QDesktopServices.openUrl(QUrl.fromLocalFile(report_dir))
         button("赛后战报", "打开战报文件夹", open_reports)
         lay = self.page_layouts["通用设置"]
+        option("通用设置", "overlay_safe", "防闪烁模式（推荐开启）")
+        note("通用设置", "开启：使用不透明背景，减少部分显卡和动态刷新率环境下的闪烁。<br>关闭：使用半透明背景。切换立即生效；若出现闪烁，请重新开启。")
         button("通用设置", "面板换边", self.toggle_side.emit)
         row = QHBoxLayout()
         for text, delta in (("面板缩小", -0.1), ("面板放大", 0.1)):
