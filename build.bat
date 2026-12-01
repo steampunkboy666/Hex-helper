@@ -1,5 +1,5 @@
 @echo off
-setlocal
+setlocal EnableDelayedExpansion
 cd /d "%~dp0"
 rem Resolve Python before isolating DLL discovery from other installed applications.
 if defined HEXHELPER_PYTHON goto build
@@ -9,7 +9,7 @@ if not exist "%HEXHELPER_PYTHON%" exit /b 1
 for %%P in ("%HEXHELPER_PYTHON%") do set "PYDIR=%%~dpP"
 set "PATH=%PYDIR%;%PYDIR%Scripts;%SystemRoot%\System32;%SystemRoot%;%SystemRoot%\System32\WindowsPowerShell\v1.0"
 set "CONDA_DLL_ARGS="
-if exist "%PYDIR%Library\bin" set CONDA_DLL_ARGS=--add-binary "%PYDIR%Library\bin\*.dll;."
+for /f "delims=" %%D in ('"%HEXHELPER_PYTHON%" tools\conda_runtime.py') do set CONDA_DLL_ARGS=!CONDA_DLL_ARGS! --add-binary "%%D;."
 if exist "%PYDIR%Library\bin" set "PATH=%PYDIR%Library\bin;%PATH%"
 set "PYTHONPATH="
 set "PYTHONHOME="
