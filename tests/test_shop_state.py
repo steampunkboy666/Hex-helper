@@ -100,6 +100,15 @@ class ShopStateTests(unittest.TestCase):
             app.Helper._sync_shop_visibility(self.h)
         self.assertEqual(logs.call_count, shown)
 
+    def test_manual_panel_reaches_actual_show_shop_path(self):
+        self.h.side.show_shop = Mock()
+        self.h.refresh = lambda: app.Helper.refresh(self.h)
+        with patch.object(app.winfx, "game_rect", return_value=(0, 0, 1920, 1080)), \
+                patch.object(app.winfx, "screen_rect", return_value=(0, 0, 1920, 1080)):
+            self.h.shop_manual = True
+            app.Helper._sync_shop_visibility(self.h)
+        self.h.side.show_shop.assert_called()
+
     def test_p_shop_survives_window_switch_and_restores_on_return(self):
         self.h.args.demo = False
         self.h._request_shop("P 键")
