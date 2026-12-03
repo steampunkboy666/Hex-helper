@@ -955,7 +955,7 @@ class Helper(QObject):
             self.log("商店已关闭（%s），推荐跟随收起" % why)
             self._sig = None
         elif self._shop_intent and not self._shop_intent_from_key:
-            # 金币区域可能是误点，未确认打开时撤销该次跟随。
+            # 金币区域可能是误点，未确认打开时撤销该次跟随；P 来源保留到再次按 P/Esc。
             self._shop_intent = False
             self._shop_intent_at = 0.0
             self.shop_revision += 1
@@ -1193,6 +1193,7 @@ class Helper(QObject):
             self.offer_hidden = False
             self._chosen_loaded_for = None
             self.log("对局 ID 改变：%s → %s，已清理上一局运行态" % (previous, gid))
+            self.refresh()
         elif not previous:
             # 同一局里 ID 迟到：当前已确认的卡仍属于这一局，等读盘后合并，不能先写盘。
             self._chosen_loaded_for = None
@@ -1500,6 +1501,7 @@ class Helper(QObject):
         if "hide" in edge:
             self.hidden_all = not self.hidden_all
             self._sig = None
+            self.refresh()      # 三选一/速查等非商店面板也要立即隐藏或恢复，不能等下一次 on_live
         if edge & {"bigger", "smaller", "dock_left", "dock_right"}:
             if "bigger" in edge or "smaller" in edge:
                 offer_active = self.side.isVisible() and self.side._mode == "offer"
