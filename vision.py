@@ -366,24 +366,87 @@ class OcrWorker:
 
 
 def _close_name(data, text):
-    """短标题的容错匹配：Windows OCR 常把两三个字的短标题认错一个字（如“台风”认成“台虱”）。
-    只在已知“这里有一张卡片”时使用：文字里含完整名称直接采用；否则找同长度、仅错一个字、且唯一的名称。"""
+    """短标题的容错匹配：Windows OCR 常把短标题认错一个字（如“台风”认成“台虱”）。
+    只在已知“这里有一张卡片”时使用：文字里含完整名称直接采用；否则找同长度、仅错一个字、
+    且唯一的名称。名称长度按名录里实际出现的长度取，5~6 字的长名称（如“魔法转物理”）同样适用。
+
+    空文本/单字不参与匹配：目录里有“？？？”这种占位强化，归一化后是空串，若当成通配符，
+    一张什么都没读出来的裁剪图就会被“补认”成它（实机回归里曾把“坚不可破”补成 1424）。"""
     names = data.augment_names()
     t = norm(text)
+    if len(t) < 2:
+        return None
     if t in names:
         return names[t]
     for nm in sorted(names, key=len, reverse=True):
         if len(nm) >= 2 and nm in t:
             return names[nm]
+    by_len = {}
+    for nm, aid in names.items():
+        if 2 <= len(nm) <= 8:
+            by_len.setdefault(len(nm), []).append((nm, aid))
     best = []
-    for seg_len in (2, 3, 4):
-        for i in range(0, max(0, len(t) - seg_len) + 1):
+    for seg_len in sorted(by_len):
+        if seg_len > len(t):
+            continue
+        for i in range(0, len(t) - seg_len + 1):
             seg = t[i:i + seg_len]
-            for nm, aid in names.items():
-                if len(nm) == seg_len and sum(a == b for a, b in zip(nm, seg)) == seg_len - 1:
+            for nm, aid in by_len[seg_len]:
+                if sum(a == b for a, b in zip(nm, seg)) == seg_len - 1:
                     best.append(aid)
     best = list(dict.fromkeys(best))
     return best[0] if len(best) == 1 else None
+
+
+def _match_name(data, text):
+    """返回 (aid, 是否可靠)。可靠 = 完整名称或包含完整名称；只差一个字算近似。
+
+    近似匹配只作为兜底：宽裁剪读出的完整标题不能被窄裁剪的“差一个字”覆盖。"""
+    names = data.augment_names()
+    t = norm(text)
+    if len(t) < 2:
+        return None, False
+    aid = names.get(t)
+    if aid is not None:
+        return aid, True
+    for nm in sorted(names, key=len, reverse=True):
+        if len(nm) >= 2 and nm in t:
+            return names[nm], True
+    return _close_name(data, text), False
+
+
+def _fit_candidates(xs):
+    """居中的等距卡片拟合：返回 [(error, count, missing_centers)]，按可信度排序。
+
+    count 是假设的卡片数（3 或 4）；missing_centers 为 [] 表示现有位置已经构成完整一行。
+    三张和四张的卡片间距相同，所以只有两张时两种假设都可能成立——把候选都留给调用方，
+    用画面二次确认，而不是靠一个阈值猜。"""
+    if len(xs) not in (2, 3):
+        return []
+    out = []
+    for count in range(max(3, len(xs)), 5):
+        offsets = tuple(i - (count - 1) / 2 for i in range(count))
+        for used in combinations(range(count), len(xs)):
+            present = [offsets[i] for i in used]
+            denom = sum(v * v for v in present)
+            if not denom:
+                continue
+            step = sum((x - 0.5) * v for x, v in zip(xs, present)) / denom
+            if step < 0.10 or offsets[-1] * step >= 0.47:
+                continue
+            error = max(abs(x - 0.5 - step * v) for x, v in zip(xs, present)) / step
+            if error >= 0.19:
+                continue
+            missing = [0.5 + step * v for i, v in enumerate(offsets) if i not in used]
+            out.append((round(error, 4), count, missing))
+    out.sort(key=lambda c: (c[0], c[1], len(c[2])))
+    kept = []
+    for cand in out:                      # 中心几乎相同的候选只留最可信的一个
+        if any(len(cand[2]) == len(other[2]) and
+               all(abs(a - b) < 0.02 for a, b in zip(cand[2], other[2])) for other in kept):
+            continue
+        kept.append(cand)
+    return kept
 
 
 def missing_title_centers(hits):
@@ -391,62 +454,212 @@ def missing_title_centers(hits):
     xs = sorted(h["cx"] for h in hits)
     if len(xs) not in (2, 3):
         return []
-    candidates = []
-    for count in range(max(3, len(xs)), 5):
-        offsets = tuple(i - (count - 1) / 2 for i in range(count))
-        for used in combinations(range(count), len(xs)):
-            present = [offsets[i] for i in used]
-            step = sum((x - 0.5) * v for x, v in zip(xs, present)) / sum(v*v for v in present)
-            if step < 0.08 or offsets[-1] * step >= 0.47:
+    candidates = _fit_candidates(xs)
+    return candidates[0][2] if candidates else []
+
+
+def _otsu_threshold(image):
+    """Otsu 阈值：标题横条里字和卡面通常分成两峰；固定 120/150 会把暗字或亮底整块读丢。"""
+    hist = image.histogram()
+    total = sum(hist)
+    if not total:
+        return 128
+    sum_all = sum(i * h for i, h in enumerate(hist))
+    weight_b, sum_b, best, threshold = 0, 0.0, -1.0, 128
+    for t, h in enumerate(hist):
+        weight_b += h
+        if not weight_b:
+            continue
+        weight_f = total - weight_b
+        if not weight_f:
+            break
+        sum_b += t * h
+        mean_b = sum_b / weight_b
+        mean_f = (sum_all - sum_b) / weight_f
+        var = weight_b * weight_f * (mean_b - mean_f) ** 2
+        if var > best:
+            best, threshold = var, t
+    return threshold
+
+
+def _title_variants(crop):
+    """把一个标题字块转成候选 OCR 变体，按尝试顺序返回。
+
+    1) 保留灰度的自然形态（暗卡亮字先反相成亮底暗字）：抗锯齿完整，最不容易把字认错；
+    2) 二值化（按字块亮度选自适应阈值）；
+    3) 反极性二值化——个别卡片文字比卡面暗。
+
+    放大最多 2 倍：实测把 38 像素高的标题放大到 3 倍反而会把“坚”“不”认成别的字，
+    2 倍以内既够 Tesseract 的字高、又不引入插值失真。"""
+    from PIL import Image, ImageOps
+    crop = ImageOps.autocontrast(crop)
+    scale = max(1, min(2, round(90 / max(1, crop.height))))
+    if scale > 1:
+        crop = crop.resize((crop.width * scale, crop.height * scale), Image.LANCZOS)
+    thr = _otsu_threshold(crop)
+    light = crop.point(lambda v, t=thr: 0 if v > t else 255)   # 暗卡亮字 → 白底黑字
+    dark = crop.point(lambda v, t=thr: 255 if v > t else 0)    # 亮卡暗字 → 白底黑字
+    hist = crop.histogram()
+    mean = sum(i * h for i, h in enumerate(hist)) / max(1, sum(hist))
+    if mean < 128:                              # 暗色卡面：反相后白底黑字
+        return [ImageOps.invert(crop), light, dark, crop]
+    return [crop, dark, light]
+
+
+def _read_title(ocr, data, gray, path, cx, cy, positions, W, H, known, limit):
+    """在一个候选中心上放大重读标题。返回 (aid 或 None, 实际识别次数)。
+
+    阈值按裁出的字块自适应，并同时试“亮字/暗字”两种极性、以及不二值化的灰度，
+    这样金卡/银卡这类亮底、以及低分辨率下发灰的字都不会整块读丢。"""
+    from PIL import Image
+    separation = min((abs(cx - x) for x in positions if abs(cx - x) > 1e-6), default=0.2)
+    widths = []
+    for hw in (0.115, 0.085, 0.055):        # 先试最宽的：长标题（5~6 字）窄框会被裁掉首尾
+        hw = min(hw, separation * 0.47)
+        if hw >= 0.025 and (not widths or hw < widths[-1] - 0.004):
+            widths.append(hw)
+    if not widths:
+        widths = [max(0.02, min(0.05, separation * 0.47))]
+    tries = 0
+    weak = None
+    for hw in widths:
+        box = (int(max(0.0, cx - hw) * W), int(max(0.0, cy - 0.075) * H),
+               int(min(1.0, cx + hw) * W), int(min(1.0, cy + 0.075) * H))
+        if box[2] - box[0] < 8 or box[3] - box[1] < 8:
+            continue
+        for variant in _title_variants(gray.crop(box)):
+            if tries >= limit:
+                return weak, tries
+            page = Image.new("L", (variant.width + 160, variant.height + 100), 255)
+            page.paste(variant, (80, 50))
+            page.save(path)
+            tries += 1
+            text = "".join(w[0] for ln in ocr.recognize(path) for w in ln)
+            aid, strong = _match_name(data, text)
+            if not aid and getattr(data, "region", None) == "TW" and norm(text) == "法師":
+                aid, strong = "tw-mage", True
+            if not aid or aid in known:
                 continue
-            error = max(abs(x - 0.5 - step*v) for x, v in zip(xs, present)) / step
-            if error < 0.19:
-                if count == len(xs):
-                    return []
-                missing = [0.5 + step*v for i, v in enumerate(offsets) if i not in used]
-                candidates.append((round(error, 3), count, missing))
-    return min(candidates)[2] if candidates else []
+            if strong:                          # 完整读出：立即采用，不再试窄裁剪
+                return aid, tries
+            if weak is None:                    # 差一个字：先记下，等更可靠的裁剪
+                weak = aid
+    return weak, tries
 
 
 def recover_missing(ocr, data, path, hits, W, H):
-    """放大可能漏读的官方名称，保留已识别卡片。"""
-    if len(hits) not in (2, 3) or not path:
+    """放大可能漏读的官方名称，保留已识别卡片。
+
+    先把“缺哪几张”的等距拟合候选列出来，再逐个放大重读；只有真的读出一个已知官方
+    名称才采用（不猜 ID）。三张/四张间距相同，两张时两种假设都试一次，谁读出名字用谁。"""
+    if len(hits) not in (2, 3) or not path or not W or not H:
         return hits
     from PIL import Image, ImageOps
-    centers = missing_title_centers(hits)
-    if not centers:
-        return hits
+    hypotheses = _fit_candidates(sorted(h["cx"] for h in hits))
+    if not hypotheses or not hypotheses[0][2]:
+        return hits                        # 已经是一整行 3/4 张，没有缺的
     known = {h["aid"] for h in hits}
     cy = sum(h["cy"] for h in hits) / len(hits)
-    full = list(hits)
     try:
         with Image.open(path) as image:
-            g = ImageOps.grayscale(image)
-        p = os.path.join(os.path.dirname(path), "title.png")
-        variants = ((0.05, 0.07, 120, 2), (0.05, 0.07, 150, 2), (0.11, 0.05, 150, 2),
-                    (0.07, 0.07, 120, 2), (0.05, 0.05, 150, 3), (0.11, 0.07, 120, 3))
-        positions = centers + [h["cx"] for h in hits]
-        for cx in centers:
-            separation = min(abs(cx - x) for x in positions if x != cx)
-            for hw, hh, thr, sc in variants[:6 // len(centers)]:
-                hw = min(hw, separation * 0.47)
-                box = (int((cx - hw) * W), int((cy - hh) * H), int((cx + hw) * W), int((cy + hh) * H))
-                t = g.crop(box).point(lambda v, thr=thr: 0 if v > thr else 255)
-                t = t.resize((t.width * sc, t.height * sc), Image.LANCZOS)
-                page = Image.new("L", (t.width + 200, t.height + 120), 255)
-                page.paste(t, (100, 60))
-                page.save(p)
-                text = "".join(w[0] for ln in ocr.recognize(p) for w in ln)
-                aid = _close_name(data, text)
-                if not aid and getattr(data, "region", None) == "TW" and norm(text) == "法師":
-                    aid = "tw-mage"
-                if aid and aid not in known:
-                    full.append({"aid": aid, "cx": cx, "cy": cy})
-                    known.add(aid)
-                    break
+            gray = ImageOps.grayscale(image)
     except OSError:
         return hits
+    p = os.path.join(os.path.dirname(path), "title.png")
+    hit_xs = [h["cx"] for h in hits]
+    best, budget = [], 14                   # 最多十几次小图识别，避免拖累游戏
+    centers_left = sum(len(c) for _, _, c in hypotheses[:3])
+    for _, count, centers in hypotheses[:3]:
+        if budget <= 0 or centers_left <= 0:
+            break
+        # 按“还要试几个中心”分配次数：先用最可信的假设，但不能把次数全花在错的那个上
+        share = max(3, budget * len(centers) // max(1, centers_left))
+        centers_left -= len(centers)
+        got, spent = [], 0
+        for ci, cx in enumerate(centers):
+            if spent >= share:
+                break
+            allow = min(8, max(2, (share - spent) // (len(centers) - ci)))
+            aid, used = _read_title(ocr, data, gray, p, cx, cy, centers + hit_xs, W, H,
+                                    known | {a for _, a in got}, allow)
+            spent += used
+            if aid:
+                got.append((cx, aid))
+        budget -= spent
+        if len(got) > len(best):
+            best = got
+        if len(centers) and len(got) == len(centers):   # 这个假设的缺卡全部读出：采用它
+            break
+    if not best:
+        return hits
+    full = list(hits) + [{"aid": aid, "cx": cx, "cy": cy} for cx, aid in best]
     return fix_taiwan_mage(data, sorted(full, key=lambda h: h["cx"]))
+
+
+def _char_cells(words):
+    """把一行 OCR 文字拆成每个字的横向格子 (char, x, y, w, h)。
+
+    OCR 只给词框，所以按字数在词框内均分。这样同一行里的两张短标题（词框被合成一个）
+    也能各自算出中心，而不是共用整行的一个中心。"""
+    cells = []
+    for wd in words:
+        text = norm(wd[0])
+        if not text:
+            continue
+        x, y = int(wd[1]), int(wd[2])
+        w, h = max(1, int(wd[3])), max(1, int(wd[4]))
+        step = w / len(text)
+        for i, ch in enumerate(text):
+            cells.append((ch, x + i * step, y, step, h))
+    return cells
+
+
+def _cover_short(text, names):
+    """text 能否由若干官方两字名正好拼成；能则返回 [(offset, aid)]，否则 []。
+
+    只用精确字面：两字名是三字及以上名称的片段（如“法師/大法師”）时，长名先匹配、
+    对应字已被占用，不会走到这里。"""
+    n = len(text)
+    best = [None] * (n + 1)
+    best[0] = []
+    for i in range(0, n - 1):
+        if best[i] is None:
+            continue
+        aid = names.get(text[i:i + 2])
+        if aid and best[i + 2] is None:
+            best[i + 2] = best[i] + [(i, aid)]
+    return best[n] or []
+
+
+def _match_short_runs(line, used, names):
+    """把没有被长名称占用的字符片段按官方两字名完整切分。
+
+    Windows OCR 会把同一基线上紧邻的两张短标题并成一行——原先两字名只认“整行等于名称”，
+    于是“台风法师”这种合并行一个都认不出。这里只在片段能被两字名精确、完整覆盖时采用，
+    且片段要么是整行，要么贴在行首/行尾（合并标题的自然形态），避免从描述文字里拼名字。"""
+    runs, start = [], None
+    for i, mark in enumerate(used):
+        if not mark and start is None:
+            start = i
+        elif mark and start is not None:
+            runs.append((start, i))
+            start = None
+    if start is not None:
+        runs.append((start, len(used)))
+    found = []
+    for a, b in runs:
+        n = b - a
+        whole = a == 0 and b == len(used)
+        if not (4 <= n <= 8 or (n == 2 and (whole or len(line) <= 9))):
+            continue
+        cover = _cover_short(line[a:b], names)
+        if not cover:
+            continue
+        for off, aid in cover:
+            found.append((a + off, 2, aid))
+            for k in range(a + off, a + off + 2):
+                used[k] = True
+    return found
 
 
 def find_augments(data, ocr_lines, W, H):
@@ -456,45 +669,54 @@ def find_augments(data, ocr_lines, W, H):
     by_len = sorted(names, key=len, reverse=True)
     hits = []
     for words in ocr_lines:
-        chars, owner = [], []
-        for i, wd in enumerate(words):
-            for ch in norm(wd[0]):
-                chars.append(ch)
-                owner.append(i)
-        line = "".join(chars)
+        cells = _char_cells(words)
+        line = "".join(c[0] for c in cells)
         if len(line) < 2:
             continue
         used = [False] * len(line)
         found = []
-        for nm in by_len:
-            if len(nm) < 2 or len(nm) > len(line) + 1:
+        for nm in by_len:                       # 长名优先，避免两字名吃掉长名的一部分
+            n = len(nm)
+            if n < 3 or n > len(line):
                 continue
-            if len(nm) == 2:
-                pos = 0 if line == nm else -1
-            else:
-                pos = line.find(nm)
-            if pos >= 0 and not any(used[pos:pos + len(nm)]):
-                found.append((pos, len(nm), names[nm]))
-                for k in range(pos, pos + len(nm)):
-                    used[k] = True
+            pos = line.find(nm)
+            while pos >= 0:                     # 同一行可能出现两次（两张同名/重复行）
+                if not any(used[pos:pos + n]):
+                    found.append((pos, n, names[nm]))
+                    for k in range(pos, pos + n):
+                        used[k] = True
+                pos = line.find(nm, pos + 1)
         if not found and 4 <= len(line) <= 16:  # OCR 偶有错字：滑窗模糊匹配
             for nm in by_len:
-                if len(nm) < 4 or len(set(nm) & set(line)) < 0.7 * len(set(nm)):
+                n = len(nm)
+                if n < 4 or n > len(line) + 1:
                     continue
-                for pos in range(0, max(1, len(line) - len(nm) + 2)):
-                    win = line[pos:pos + len(nm)]
-                    if len(win) >= len(nm) - 1 and difflib.SequenceMatcher(None, win, nm).ratio() >= 0.82:
-                        if not any(used[pos:pos + len(nm)]):
-                            found.append((pos, len(nm), names[nm]))
-                            for k in range(pos, pos + len(nm)):
-                                used[k] = True
-                        break
+                if len(set(nm) & set(line)) < 0.7 * len(set(nm)):
+                    continue
+                for pos in range(0, max(1, len(line) - n + 2)):
+                    win = line[pos:pos + n]
+                    # 允许尾部少一个字（字符被截断），但绝不允许越界——这里越界会直接
+                    # 抛 IndexError 杀掉整个画面线程，用户看到的就是“再也不弹”。
+                    if len(win) < n - 1 or any(used[pos:pos + len(win)]):
+                        continue
+                    # 同长度窗口按“同位置只错一个字”判断：4~5 字标题错一个字时
+                    # SequenceMatcher 只有 0.75~0.80，达不到 0.82，会被整体漏掉。
+                    if len(win) == n:
+                        if sum(a == b for a, b in zip(win, nm)) < n - 1:
+                            continue
+                    elif difflib.SequenceMatcher(None, win, nm).ratio() < 0.82:
+                        continue
+                    found.append((pos, len(win), names[nm]))
+                    for k in range(pos, pos + len(win)):
+                        used[k] = True
+                    break
+        found.extend(_match_short_runs(line, used, names))
         if not found and getattr(data, "region", None) == "TW" and line == "法師":
             found = [(0, 2, "tw-mage")]
         for pos, ln, aid in found:
-            ws = [words[owner[k]] for k in range(pos, min(pos + ln, len(owner)))]
-            x0, y0 = min(w[1] for w in ws), min(w[2] for w in ws)
-            x1, y1 = max(w[1] + w[3] for w in ws), max(w[2] + w[4] for w in ws)
+            part = cells[pos:pos + ln]
+            x0, y0 = min(c[1] for c in part), min(c[2] for c in part)
+            x1, y1 = max(c[1] + c[3] for c in part), max(c[2] + c[4] for c in part)
             hits.append({"aid": aid, "cx": (x0 + x1) / 2 / W, "cy": (y0 + y1) / 2 / H})
     best = []
     for h0 in hits:

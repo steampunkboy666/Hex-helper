@@ -15,7 +15,8 @@ with patch.object(config.Settings,"save"):
  p.move_equipment(QPoint(500,300));p.save_equipment_position();saved=s['equipment_position'];assert saved is not None
  p.lock_button.click();q.processEvents();assert p.equipment_locked
  p.dismiss();p.show_shop(hid,[],0,(0,0,3840,2160));q.processEvents();assert abs(p.x()-500)<=2 and abs(p.y()-300)<=2
- p.move_equipment(QPoint(-10000,10000));assert p.x()>=0 and p.y()+p.height()<=1440
+ l,t,w,h=p._lg
+ p.move_equipment(QPoint(-10000,10000));assert abs(p.x()-l)<=1 and abs(p.y()+p.height()-(t+h))<=1
  p.show_overview(hid,(0,0,3840,2160));q.processEvents();assert not p.lock_button.isVisible();assert p.windowFlags() & Qt.WindowTransparentForInput
  p.dismiss()
 print('PASS lock, drag save/restore, bounds and overview passthrough')

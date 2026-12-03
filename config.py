@@ -28,6 +28,7 @@ LOG_PATH = os.path.join(DATA_DIR, "helper.log")
 
 DEFAULTS = {
     "region": "CN",
+    "region_chosen": False,      # 用户是否真正选过区服（默认值不算“已选择”，首次启动才问一次）
     "feedback_url": "https://hex-helper-feedback.aram-helper.workers.dev/v1/feedback",
     "equipment_position": None,  # Relative position within available game-window space
     "dock_side": "right",        # 对局内面板停靠在游戏画面的 left / right
@@ -62,7 +63,9 @@ DEFAULTS = {
     "include_teammates": False,  # 选人阶段把队友英雄也列出来
     "any_mode": False,           # 非大乱斗也显示
     # 组合键，避免和游戏内按键冲突（游戏里几乎没有 Ctrl+Alt 组合）
-    "hotkeys": {"shop": "TAB", "augment": "Ctrl+Alt+A", "undo": "Ctrl+Alt+Z", "hide": "Ctrl+Alt+H",
+    # "shop" 是 PR #3 的按住/按一下出装键；"manual" 保留原版 Ctrl+Alt+S 手动覆盖的兼容性。
+    "hotkeys": {"shop": "TAB", "manual": "Ctrl+Alt+S", "augment": "Ctrl+Alt+A", "undo": "Ctrl+Alt+Z",
+                "hide": "Ctrl+Alt+H",
                 "bigger": "Ctrl+Alt+]", "smaller": "Ctrl+Alt+[", "dock_left": "Ctrl+Alt+,", "dock_right": "Ctrl+Alt+."},
 }
 
@@ -71,20 +74,42 @@ class Settings:
     def __init__(self):
         self.path = os.path.join(DATA_DIR, "settings.json")
         self.v = json.loads(json.dumps(DEFAULTS))
+        self.loaded = False
+        migrated = False
         try:
             with open(self.path, encoding="utf-8") as f:
                 saved = json.load(f)
+            self.loaded = True
+            if not isinstance(saved, dict):
+                saved = {}
             for k, val in saved.items():
                 if k == "hotkeys" and isinstance(val, dict):
-                    self.v["hotkeys"].update({a: b for a, b in val.items() if a in self.v["hotkeys"] and not (a == "shop" and b == "Ctrl+Alt+S")})
+                    # 旧版把 Ctrl+Alt+S 当作“商店手动开关”。PR #3 把 shop 改成按住/按一下的
+                    # 出装键后，这个旧值不能再覆盖新的 TAB 默认值；下面会把它迁移到 manual。
+                    legacy_manual = val.get("shop") == "Ctrl+Alt+S"
+                    for key, binding in val.items():
+                        if key not in self.v["hotkeys"]:
+                            continue
+                        if key == "shop" and legacy_manual:
+                            continue
+                        self.v["hotkeys"][key] = binding
+                    if "manual" not in val and legacy_manual:
+                        self.v["hotkeys"]["manual"] = "Ctrl+Alt+S"
+                        migrated = True
                 elif k in DEFAULTS:
                     self.v[k] = val
+            # 旧版本已经保存过 CN/TW，说明用户选过区服：迁移为“已选择”，不再重复弹窗。
+            if "region_chosen" not in saved and saved.get("region") in ("CN", "TW"):
+                self.v["region_chosen"] = True
+                migrated = True
             for mode in ("simple", "original"):
                 key = "shop_" + mode + "_build_count"
                 if key not in saved:
                     self.v[key] = 3
         except (OSError, ValueError):
             pass
+        if migrated:
+            self.save()
 
     def __getitem__(self, k):
         return self.v[k]
