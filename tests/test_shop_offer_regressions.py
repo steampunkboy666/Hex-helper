@@ -84,6 +84,30 @@ class OfferTests(unittest.TestCase):
             (found,) = vision.missing_title_centers(hits(*(p for i, p in enumerate(four) if i != missing)))
             self.assertAlmostEqual(found, expected)
 
+    def test_full_reroll_does_not_commit_previous_offer(self):
+        full=hits(.26,.50,.74)
+        replacement=[dict(h,aid='new'+h['aid']) for h in full]
+        crop=(0,0,1,1);now=100.0
+        def tick(timeout):
+            nonlocal now
+            now+=7.0
+        ocr=State(ready=True,dead=lambda:False,last_error=None,
+                  ocr_screen=Mock(side_effect=[(full,300,100),(replacement,300,100)]))
+        h=State(args=State(demo=False),stop=State(is_set=Mock(side_effect=[False,False,True])),
+                ocr=ocr,vq=State(get=tick),data=object(),live={'time':3,'level':3},game_no=1,
+                shop_revision=0,shop_manual=False,shop_state=False,last_click=None,settings={'augment_ocr':True,'overlay_safe':True},
+                side=State(phys_rect=None),log=Mock(),
+                bus=State(offer=State(emit=Mock()),layout=State(emit=Mock())),
+                aug_crops=lambda rect:((crop,1920,300),),
+                _offer_click={'zone':'reroll','key':frozenset(x['aid'] for x in full),'at':100})
+        with (patch.object(app.winfx,'game_rect',return_value=(0,0,1920,1080)),
+              patch.object(app.winfx,'foreground_is_game',return_value=True),
+              patch.object(app,'time',State(time=lambda:now)),
+              patch.object(vision,'find_augments',side_effect=lambda _,lines,w,h:lines),
+              patch.object(vision,'recover_missing',side_effect=lambda o,d,p,c,w,h:c)):
+            app.Helper.vision_loop(h)
+        self.assertEqual([c.args[0] for c in h.bus.offer.emit.call_args_list],[full,replacement])
+
     def test_wider_scan_recovers_partial_and_later_dropout_keeps_full_offer(self):
         first, third = hits(0.26, 0.50, 0.74)[::2]
         full = hits(0.26, 0.50, 0.74)
