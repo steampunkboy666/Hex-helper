@@ -3,7 +3,7 @@
 全部离线，用本地缓存的真实英雄/装备数据：
   1. 导入出装：生成的推荐页内容（不含鞋子）；写入时保留玩家自己的推荐页、不重复堆积本程序的页；
   2. 赛后战报：用一份按客户端赛后统计格式构造的数据（tests/fixtures/eog_sample.json）算大腿分、MVP，并渲染战报图；
-  3. 精简模式：商店/三选一面板比标准模式短，关键信息还在；
+  3. 显示模式：简洁版保留推荐，详细版额外展示数据来源与评分说明；
   4. 分项开关：关掉某个面板后对应场景不再显示，其他面板不受影响；
   5. 控制台“显示与功能”区域截图。
 图片输出到 tests/out/。用法：py -3 tests/test_new_features.py
@@ -175,9 +175,11 @@ lst = advisor._hero_list(d, HERO, "gold")[:3]
 offer = [str(e["augmentId"]) for e in lst]
 ev = advisor.evaluate_offer(d, HERO, offer, [])
 own = [advisor.top_items_model(d, HERO, [], 0)[0]["itemId"]]
-hs = {}
+panel_labels = {}
+from PySide6.QtWidgets import QLabel  # noqa: E402
 for preset in ("standard", "lite"):
-    settings.v["preset"] = preset
+    settings.v["offer_display_mode"] = "detailed" if preset == "standard" else "simple"
+    settings.v["shop_display_mode"] = "original" if preset == "standard" else "simple"
     for kind in ("offer", "shop"):
         for _ in range(2):
             panel._fit = 1.0
@@ -186,12 +188,14 @@ for preset in ("standard", "lite"):
             else:
                 panel.show_shop(HERO, own, 2500, RECT)
             pump()
-        hs[(kind, preset)] = grab(panel.frame, os.path.join(OUT, "精简_%s_%s.png" % (kind, preset)))
-for kind in ("offer", "shop"):
-    check("%s 面板精简后更短" % {"offer": "三选一", "shop": "商店"}[kind],
-          hs[(kind, "lite")] < hs[(kind, "standard")] * 0.8,
-          "标准 %d px → 精简 %d px" % (hs[(kind, "standard")], hs[(kind, "lite")]))
-settings.v["preset"] = "standard"
+        grab(panel.frame, os.path.join(OUT, "精简_%s_%s.png" % (kind, preset)))
+        panel_labels[kind, preset] = "\n".join(label.text() for label in panel.frame.findChildren(QLabel))
+for kind, title, detail in (("offer", "海克斯强化", "综合 = 单项胜率"), ("shop", "核心三件套", "单件装备：")):
+    check(f"{title}简洁版保留推荐，详细版补充说明",
+          title in panel_labels[kind, "lite"] and detail not in panel_labels[kind, "lite"]
+          and detail in panel_labels[kind, "standard"])
+settings.v["offer_display_mode"] = config.DEFAULTS["offer_display_mode"]
+settings.v["shop_display_mode"] = config.DEFAULTS["shop_display_mode"]
 
 # 拼对比图
 from PIL import Image, ImageDraw, ImageFont  # noqa: E402
@@ -268,19 +272,18 @@ cw.show()
 pump()
 changed = []
 cw.setting_changed.connect(lambda k, v: changed.append((k, v)))
-from PySide6.QtWidgets import QCheckBox, QComboBox  # noqa: E402
-cb = [c for c in cw.findChildren(QCheckBox) if "导入出装" in c.text()][0]
+cb = cw.option_checks["import_item_set"]
 check("导入出装默认开启", cb.isChecked() and config.DEFAULTS["import_item_set"] is True)
-rb = [c for c in cw.findChildren(QCheckBox) if "战报" in c.text()][0]
+rb = cw.option_checks["post_game_report"]
 check("赛后战报是可选项、默认开启", rb.isChecked() and config.DEFAULTS["post_game_report"] is True, rb.text())
 cb.setChecked(False)
 rb.setChecked(False)
-cw.findChildren(QComboBox)[0].setCurrentIndex(1)
+cw.offer_mode_combo.setCurrentIndex(cw.offer_mode_combo.findData("detailed"))
 check("取消勾选/切换会发出设置变更", ("import_item_set", False) in changed and ("post_game_report", False) in changed
-      and ("preset", "lite") in changed, str(changed))
+      and ("offer_display_mode", "detailed") in changed, str(changed))
 cb.setChecked(True)
 rb.setChecked(True)
-cw.findChildren(QComboBox)[0].setCurrentIndex(0)
+cw.offer_mode_combo.setCurrentIndex(cw.offer_mode_combo.findData("simple"))
 pump()
 cw.grab().save(os.path.join(OUT, "控制台_显示与功能.png"))
 cw.hide()

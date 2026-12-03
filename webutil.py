@@ -9,7 +9,7 @@ import urllib.error
 import urllib.request
 
 # 如实标明是哪个程序、去哪里找到作者（已实测 aramgg/op.gg/腾讯/图标站都不拦这种标识）
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 VERSION_TITLE = f"Hex Helper {VERSION} · " + ("测试版" if "-" in VERSION else "正式版")
 REPO = "steampunkboy666/Hex-helper"
 UA = "HexHelper/%s (+https://github.com/%s)" % (VERSION, REPO)

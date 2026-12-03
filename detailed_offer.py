@@ -18,20 +18,22 @@ def render_offer(self, hid, ev, game_rect):
     label = d.source_label(source) if source else '暂无统计'
     if source == 'opgg':
         label += ' 梯队'
-    self.header(lay, hid, '海克斯强化 · %s' % (hero['title'] if hero else '未识别英雄'), '已选 %d 个 &nbsp;|&nbsp; 强化数据 %s' % (len(ev['chosen']), esc(label)))
+    self.header(lay, hid, '海克斯强化 · %s' % (hero['title'] if hero else '未识别英雄'), '本次评分已选 %d 个 &nbsp;|&nbsp; 强化数据 %s' % (len(ev['chosen']), esc(label)))
     self._n_opts = len(ev['options'])
     rank = sorted((o for o in ev['options'] if o.get('order')), key=lambda o: o['order'])
     if rank:
         lay.addWidget(lab('推荐顺序：' + ' &gt; '.join(("<b style='color:%s'>%s</b>" % (GOLD if i == 0 else TXT, esc(o['name'])) for i, o in enumerate(rank))), S(12), TXT, wrap=True))
     for i, o in enumerate(ev['options']):
         lay.addWidget(_option(self, o, i + 1))
-    if self._offer_compact:
-        self._place(game_rect)
-        return
     if ev['chosen']:
-        lay.addWidget(section_title(ctx, '已选强化'))
-        lay.addWidget(lab('&nbsp;&nbsp;'.join(("<span style='color:%s'>%s</span> %s" % (RARITY_COL[c['rarity']], esc(c['name']), pct(c['wr'], 0) if c['wr'] is not None else tier_text(c['tier'])) for c in ev['chosen'])), S(11), TXT, wrap=True, width=S(346)))
-    lay.addWidget(lab('综合 = 单项胜率 + 组合加分（该英雄高胜率三件组合，真实统计）+ 联动（关键词推断）' + ('· 套路说明按强化描述推断，出装为该英雄真实统计' if ctx.settings['aug_notes'] else '') + ' · 选错了可按撤销键', S(10), DIM, wrap=True))
+        # 紧凑布局也必须保留“已选强化”，它正是本次评分实际使用的列表。
+        if self._offer_compact:
+            lay.addWidget(lab('已选：' + '、'.join(("<span style='color:%s'>%s</span> %s" % (RARITY_COL[c['rarity']], esc(c['name']), pct(c['wr'], 0) if c['wr'] is not None else tier_text(c['tier'])) for c in ev['chosen'])), S(10), DIM, wrap=True))
+        else:
+            lay.addWidget(section_title(ctx, '已选强化'))
+            lay.addWidget(lab('&nbsp;&nbsp;'.join(("<span style='color:%s'>%s</span> %s" % (RARITY_COL[c['rarity']], esc(c['name']), pct(c['wr'], 0) if c['wr'] is not None else tier_text(c['tier'])) for c in ev['chosen'])), S(11), TXT, wrap=True, width=S(346)))
+    if not self._offer_compact:
+        lay.addWidget(lab('综合 = 单项胜率 + 组合加分（该英雄高胜率三件组合，真实统计）+ 联动（关键词推断）' + ('· 套路说明按强化描述推断，出装为该英雄真实统计' if ctx.settings['aug_notes'] else '') + ' · 选错了可按撤销键', S(10), DIM, wrap=True))
     self._place(game_rect)
 
 def _option(self, o, idx):

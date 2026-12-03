@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import queue
+import subprocess
 import sys
 import threading
 import time
@@ -35,6 +36,54 @@ ARAM_QUEUES = (450, 2400)
 NON_ARAM_MODES = ("CLASSIC", "CHERRY", "TUTORIAL", "PRACTICETOOL", "TFT")  # 召唤师峡谷/斗魂/训练等不显示
 logger = logging.getLogger("aram")
 
+# 已确认强化记录：按“对局 ID + 区服”保存，重启后仍在同一局才恢复。
+# 只保存点击确认过的卡片；三选一消失时靠猜测补记的候选不会写入。
+CHOSEN_PATH = os.path.join(config.DATA_DIR, "chosen.json")
+
+
+def load_chosen_record(path=None):
+    """读取本机记录；文件不存在、损坏或字段不完整时返回 None。"""
+    path = path or CHOSEN_PATH
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    region, game_id = data.get("region"), data.get("game_id")
+    chosen = data.get("chosen")
+    if region not in ("CN", "TW") or not game_id or not isinstance(chosen, list):
+        return None
+    return {"region": region, "game_id": str(game_id),
+            "chosen": [str(a) for a in chosen if isinstance(a, (str, int))],
+            "saved_at": data.get("saved_at")}
+
+
+def save_chosen_record(region, game_id, chosen, path=None):
+    """原子写入：先写同目录临时文件并落盘，再用 os.replace 替换，避免半截文件。"""
+    path = path or CHOSEN_PATH
+    payload = {"region": region, "game_id": str(game_id),
+               "chosen": [str(a) for a in chosen],
+               "saved_at": time.time()}
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        return False
+
+
 
 class Bus(QObject):
     phase = Signal(str)
@@ -50,6 +99,7 @@ class Bus(QObject):
     shop_scan = Signal(int, str, bool)
     layout = Signal(str, object, bool)
     report = Signal(object)
+    match = Signal(str)
 
 
 class Toast(QWidget):
@@ -90,6 +140,8 @@ class Helper(QObject):
         super().__init__()
         self.qapp, self.args = qapp, args
         self.settings = config.Settings()
+        # 运行中的区服固定为启动时的选择；设置页切换只保存，重启后才换数据源/OCR/记录命名空间。
+        self.runtime_region = self.settings["region"]
         self.data = Data(config.CACHE_DIR, self.settings["region"])
         self.bus = Bus()
         self.stop = threading.Event()
@@ -109,8 +161,21 @@ class Helper(QObject):
         # 状态
         self.phase, self.live, self.champ_hero, self.hero_id = "None", None, None, None
         self.cards, self.offer, self.chosen = [], None, []
-        self.shop_state, self.overview_manual = False, False   # 商店面板是否应显示 / 强化速查
+        self.shop_state, self.overview_manual = False, False   # 出装面板实际显示 / 强化速查
         self.shop_revision, self.shop_manual = 0, False
+        # 商店物理状态与出装快捷键分开：shop_open 是画面/按键确认的“商店真的开着”，
+        # _shop_intent 是刚按下 P/金币按钮、等待画面确认的打开意图；两者都不受 Ctrl+Alt+H 影响。
+        self.shop_open, self._shop_intent = False, False
+        self._shop_intent_at = 0.0
+        self._shop_intent_from_key = False
+        self._shop_escape_suppressed = False
+        self._equip_hotkey_on = False
+        self._shop_demo_override = False
+        self.match_id = None                 # LCU gameflow/session 里的对局 ID（只作恢复键）
+        self._chosen_confirmed = set()       # 点击确认过的强化 ID；猜测补记的不在此列
+        self._chosen_lock = threading.Lock()
+        self._chosen_loaded_for = None
+        self.restart_requested = False
         self.hidden_all, self.last_click, self.prev_time = False, None, 0
         self.demo_t0 = None
         self._sig = None
@@ -145,6 +210,7 @@ class Helper(QObject):
         b.checks.connect(self.on_checks)
         b.detail.connect(self.on_detail)
         b.report.connect(self.show_report)
+        b.match.connect(self.on_match_id)
         c = self.control
         c.toggle_side.connect(self.toggle_side)
         c.scale_changed.connect(self.change_scale)
@@ -152,6 +218,7 @@ class Helper(QObject):
         c.preview_requested.connect(self.preview_feature)
         c.refresh_data.connect(lambda: self.load_data(force=True))
         c.quit_requested.connect(self.quit)
+        c.restart_requested.connect(self.restart)
         c.run_check.connect(self.run_selfcheck)
         c.export_diag.connect(self.export_diag)
         c.report_bug.connect(self.open_feedback)
@@ -309,10 +376,18 @@ class Helper(QObject):
                         if self.settings["post_game_report"] and not self._report_busy:
                             self._report_busy = True
                             self.pool.submit(self._guard(lambda l=lcu: self.make_report(l)))
-                if phase == "ChampSelect":
-                    if queue_id is None:
+                if phase in ("ChampSelect", "InProgress"):
+                    # 只从官方客户端 session 取对局标识（gameId），不读其他玩家数据。
+                    need_session = (phase == "ChampSelect" and queue_id is None) or \
+                                   (phase == "InProgress" and not self.match_id)
+                    if need_session:
                         gs = lcu.get("/lol-gameflow/v1/session") or {}
-                        queue_id = ((gs.get("gameData") or {}).get("queue") or {}).get("id")
+                        gid = (gs.get("gameData") or {}).get("gameId")
+                        if gid:
+                            self.bus.match.emit(str(gid))
+                        if phase == "ChampSelect":
+                            queue_id = ((gs.get("gameData") or {}).get("queue") or {}).get("id")
+                if phase == "ChampSelect":
                     sess = lcu.get("/lol-champ-select/v1/session")
                     if sess:
                         aram = self.settings["any_mode"] or sess.get("benchEnabled") or queue_id in ARAM_QUEUES \
@@ -346,8 +421,9 @@ class Helper(QObject):
             self._shop_until = time.monotonic() + max(1, int(self.settings["shop_auto_hide_secs"]))
         else:
             self._shop_until = 0.0
+        self._equip_hotkey_on = (time.monotonic() < self._shop_until) if self.settings["shop_trigger_mode"] == "press" else self._equip_hotkey_on
         self._sig = None
-        self.refresh()
+        Helper._sync_shop_visibility(self)
 
     def change_setting(self, key, val):
         """控制台里改了显示/功能开关：保存并立即重画。"""
@@ -356,8 +432,19 @@ class Helper(QObject):
             self.side.set_safe_mode(val)
             self.previews.panel.set_safe_mode(val)
         self.control.refresh_home_settings(self.settings)
+        if key == "region":
+            # 区服影响数据源、译名和 OCR 语言，运行中不半切换；保存选择，重启后生效。
+            self.settings.set("region_chosen", True)
+            self.log("区服已保存：%s（重启程序后生效，选择已保留）" % self.region_label(val))
+            self.bus.status.emit("data", "区服已保存为%s，重启程序后生效" % self.region_label(val), None)
+            self.toast.say("区服已保存：%s。重启 Hex Helper 后生效。" % self.region_label(val),
+                           winfx.game_rect() or winfx.screen_rect(), 5000)
+            self._sig = None
+            self.refresh()
+            return
         if key in ("hotkeys", "shop_trigger_mode"):
             self._shop_until = 0.0
+            self._equip_hotkey_on = False
             self.set_shop(False, "按住快捷键")
         if key == "shop_auto_hide_secs" and getattr(self, "_shop_until", 0) > time.monotonic():
             self._shop_until = time.monotonic() + max(1, int(val))
@@ -366,8 +453,11 @@ class Helper(QObject):
         if key == "hotkeys":
             self.hk = {k: winfx.parse_hotkey(v) for k, v in val.items()}
             self.prev_keys = {}
+            self._equip_hotkey_on = False
             self.set_shop(False, "按住快捷键")
             self.refresh_shop_status()
+        if key == "check_update" and val:
+            self.pool.submit(self._guard(self.check_update))
         if key == "offer_panel_secs" and self.offer:
             self._offer_gen = getattr(self, "_offer_gen", 0) + 1
             self.offer_hidden = False
@@ -387,8 +477,13 @@ class Helper(QObject):
             self.side._last()
         if key in ("preset", "aug_notes", "show_champ_select", "champ_expand_mode") and self.cs.isVisible():
             self.cs.render()
+        Helper._sync_shop_visibility(self)
         self.refresh()
         self.previews.refresh(key)
+
+    @staticmethod
+    def region_label(region):
+        return "台服 · 繁體中文" if region == "TW" else "国服 · 简体中文"
 
     def make_report(self, lcu):
         """对局结束：读赛后统计，算大腿分，交给界面画战报。客户端刚进结算页时数据可能还没准备好，重试几次。"""
@@ -573,6 +668,18 @@ class Helper(QObject):
             a[max(0, m[1]):max(0, m[3]), max(0, m[0]):max(0, m[2])] = 0
         return a, m
 
+    def _augment_ocr_allowed(self):
+        """真实商店打开（或等待打开基线）时暂停强化 OCR；出装快捷键单独显示面板不暂停。"""
+        try:
+            enabled = bool(self.settings["augment_ocr"])
+        except (KeyError, TypeError):
+            enabled = False
+        waiting = getattr(self, "_shop_intent", False)
+        if waiting and getattr(self, "_shop_intent_from_key", False):
+            waiting = time.time() - self._shop_intent_at < 2.5
+        return bool(getattr(getattr(self, "ocr", None), "ready", False) and enabled
+                    and not (getattr(self, "shop_open", False) or waiting))
+
     def vision_loop(self):
         """画面线程（只读屏幕像素）。
 
@@ -608,6 +715,7 @@ class Helper(QObject):
                 scan_last, prev_thumb, cur, pend_key, pend_n, none_n = 0.0, None, None, None, 0, 0
                 burst_until, last_level, rescans, ref, ref_t = 0.0, None, [], None, 0.0
                 shop_prev, shop_due, close_due, open_frame = False, 0.0, 0.0, None
+                shop_probe_at = 0.0
                 gone_t, n_scan, measured_game, last_wide_scan = 0.0, 0, None, 0.0
                 cost, slow, told = 0.0, base_slow, False
             if ev == "click" and (cur or now - gone_t < 120):
@@ -615,9 +723,64 @@ class Helper(QObject):
                 # 0.7 / 1.8 / 3.5 秒后各看一次结果（选择后卡片有一段消失动画，看一次不一定准）
                 rescans = [now + 0.7, now + 1.8, now + 3.5]
             rescan_at = rescans[0] if rescans else 0.0
-            # Equipment visibility is controlled only by the held shortcut.
-            # Do not interpret scoreboard pixels as an open/closed shop.
-            if not (self.ocr.ready and self.settings["augment_ocr"]) or self.shop_state:
+            # ---------------- 商店开关的独立画面确认（与出装快捷键、强化 OCR 分离）
+            # 打开：必须先有 P/金币按钮的意图，再用一帧有效的高分确认基线，普通画面的暗色区域不会误开。
+            # 关闭：以已确认的打开基线为前提，连续两帧有效低分才收起；单帧误判/无效截图不清状态。
+            revision = self.shop_revision
+            intent = bool(getattr(self, "_shop_intent", False))
+            opened = bool(getattr(self, "shop_open", False))
+            try:
+                extent_map = self.settings["shop_extent"] or {}
+            except (KeyError, TypeError):
+                extent_map = {}
+            extent = extent_map.get("%dx%d" % (rect[2], rect[3]))
+            if intent and not opened:
+                if now >= shop_probe_at:
+                    score = sensor.score(rect, extent)
+                    desc = "无有效画面" if score is None else "底色 %.2f" % score
+                    expired = now - self._shop_intent_at >= 2.5
+                    if score is not None and score >= sensor.OPEN:
+                        self.bus.shop_scan.emit(revision, "画面确认打开（%s）" % desc, True)
+                    elif expired and not self._shop_intent_from_key:
+                        self.bus.shop_scan.emit(revision, "画面未确认商店打开（%s）" % desc, False)
+                    shop_probe_at = now + (2.0 if expired else 0.35)
+            elif opened:
+                if shop_watch.ready(now, revision, True, click=ev == "click"):
+                    score = sensor.score(rect, extent)
+                    verdict = shop_watch.observe(now, score, True)
+                    if verdict is not None:
+                        self.bus.shop_scan.emit(revision, "画面确认关闭（底色 %.2f）" % score, False)
+            # ---------------- 商店面板位置：只在真实商店打开时量一次（全屏截图很贵，不能跟着快捷键反复截）
+            if opened != shop_prev:
+                shop_prev = opened
+                if opened:
+                    if extent and measured_game == self.game_no:
+                        shop_due, open_frame, close_due = 0.0, None, 0.0
+                    else:
+                        shop_due, open_frame, close_due = now + 0.5, None, 0.0
+                else:
+                    shop_due, close_due = 0.0, (now + 0.55 if open_frame is not None else 0.0)
+            try:
+                if opened and shop_due and now >= shop_due:
+                    shop_due = 0.0
+                    fr, mask = self.small_frame(rect)
+                    open_frame = (fr, mask)
+                    ext = layout.shop_extent_array(fr[:, :, 0], fr[:, :, 1], fr[:, :, 2])
+                    if ext and any(v is not None for v in ext[:2]):
+                        self.bus.layout.emit("shop", layout.widen(ext), False)
+                elif close_due and now >= close_due:
+                    close_due = 0.0
+                    fr, _ = self.small_frame(rect, open_frame[1])
+                    ext = layout.shop_extent_diff(open_frame[0], fr)
+                    open_frame = None
+                    if ext and None not in ext[:2]:
+                        measured_game = self.game_no
+                        self.bus.layout.emit("shop", layout.widen(ext), True)
+            except Exception:  # noqa: BLE001
+                self.log("测量商店位置出错：\n%s" % traceback.format_exc())
+                open_frame, close_due = None, 0.0
+            # 真实商店打开（或正在等待基线）时暂停强化 OCR；出装快捷键单独显示面板时 OCR 继续。
+            if not Helper._augment_ocr_allowed(self):
                 continue
             snap = self.live
             if snap is None:
@@ -725,25 +888,124 @@ class Helper(QObject):
                     self.bus.offer.emit(None)
 
     # ------------------------------------------------------------ 状态更新（主线程）
+    def _shop_display_state(self):
+        """返回 (是否实际显示, 原因)。只在这里决定可见性：快捷键、手动覆盖、真实商店、锁定的优先级分开。"""
+        settings = getattr(self, "settings", {}) or {}
+        try:
+            panel_enabled = bool(settings["show_shop_panel"])
+        except (KeyError, TypeError):
+            panel_enabled = True
+        if not panel_enabled:
+            return False, "出装推荐已关闭"
+        if getattr(self, "hidden_all", False):
+            return False, "已隐藏全部面板"
+        demo = bool(getattr(getattr(self, "args", None), "demo", False))
+        if getattr(self, "live", None) is None or not (demo or getattr(self, "_fg", True)):
+            return False, "未在对局中"
+        if demo and getattr(self, "_shop_demo_override", False):
+            return True, "演示"
+        control = getattr(self, "control", None)
+        if control is not None and control.settings_window.isActiveWindow():
+            return False, "设置窗口前置"
+        if getattr(self, "chatting", False):
+            return False, "聊天输入中"
+        if getattr(self, "_shop_escape_suppressed", False):
+            return False, "Esc"
+        if getattr(self, "_shop_intent", False) or getattr(self, "shop_open", False):
+            return True, "商店跟随"
+        if getattr(self, "shop_manual", False):
+            return True, "手动"
+        if getattr(self, "_equip_hotkey_on", False):
+            return True, "出装快捷键"
+        side = getattr(self, "side", None)
+        if side is not None and not getattr(side, "equipment_locked", True):
+            return True, "解锁固定"
+        return False, ""
+
+    def _sync_shop_visibility(self):
+        visible, why = Helper._shop_display_state(self)
+        setter = getattr(self, "set_shop", None)
+        if setter is not None:
+            setter(visible, why)
+
+    def _set_shop_display(self, state, why=""):
+        if state == self.shop_state:
+            return
+        self.shop_state = state
+        self.log("出装面板：%s%s" % ("显示" if state else "收起", "（%s）" % why if why else ""))
+        self.refresh()
+
+    def _apply_shop_verdict(self, state, why):
+        """画面线程的商店判定。打开必须先有 P/金币按钮的打开意图；关闭必须已有可信打开基线。"""
+        if state:
+            if not (self._shop_intent or self.shop_open):
+                return  # 普通画面里的暗色区域不能单独把推荐打开
+            if not self.shop_open:
+                self.shop_open = True
+                self.shop_revision += 1
+                self.log("商店已打开（%s）" % why)
+                self._sig = None
+            Helper._sync_shop_visibility(self)
+            return
+        if self.shop_open:
+            self.shop_open = False
+            self._shop_intent = False
+            self._shop_intent_at = 0.0
+            self.shop_revision += 1
+            self.log("商店已关闭（%s），推荐跟随收起" % why)
+            self._sig = None
+        elif self._shop_intent and not self._shop_intent_from_key:
+            # 金币区域可能是误点，未确认打开时撤销该次跟随。
+            self._shop_intent = False
+            self._shop_intent_at = 0.0
+            self.shop_revision += 1
+            self.log("未确认商店打开（%s），取消本次跟随" % why)
+            self._sig = None
+        else:
+            return
+        Helper._sync_shop_visibility(self)
+
+    def _request_shop(self, why, opening=None, *, from_key=False):
+        """按键触发保持到再次关店，金币区域触发需要画面确认。"""
+        opening = not (self.shop_open or self._shop_intent) if opening is None else bool(opening)
+        if opening:
+            self._shop_intent = True
+            self._shop_intent_at = time.time()
+            self._shop_intent_from_key = from_key
+            self.shop_open = False
+            self.log("请求打开商店（%s），等待画面确认" % why)
+        else:
+            self.shop_open = False
+            self._shop_intent = False
+            self._shop_intent_at = 0.0
+            self.log("关闭商店（%s），推荐跟随收起" % why)
+        self.shop_revision += 1
+        self._sig = None
+        Helper._sync_shop_visibility(self)
+
     def set_shop(self, state, why="", *, source="shortcut"):
         if source == "vision":
-            return  # 出装显隐由快捷键控制，忽略旧画面识别结果
+            self._apply_shop_verdict(bool(state), why)
+            return
         if source == "demo":
             if not self.args.demo:
                 return
             self._shop_demo_override = bool(state)
         if source == "escape":
+            self.shop_manual = False
+            self.shop_open = False
+            self._shop_intent = False
+            self._shop_intent_at = 0.0
             self._shop_until = 0.0
             self._shop_demo_override = False
             self._shop_escape_suppressed = True
+            self._equip_hotkey_on = False
+            self.shop_revision += 1
             if self.side._mode == "shop":
                 self.side.dismiss()  # 同时结束解锁固定显示，避免下一次轮询立即重开
-        self.shop_revision += 1
-        self.shop_manual = state and why == "手动"
-        if state != self.shop_state:
-            self.shop_state = state
-            self.log("商店面板：%s%s" % ("显示" if state else "收起", "（%s）" % why if why else ""))
-            self.refresh()
+            Helper._sync_shop_visibility(self)
+            return
+        self._set_shop_display(bool(state), why)
 
     def on_layout(self, mode, ext, from_diff):
         """画面线程量到的商店面板/三选一卡片左右边缘。"""
@@ -780,6 +1042,13 @@ class Helper(QObject):
             self.cs.dismissed = False
             self.cs.details_expanded = False
             self.chosen.clear()
+            Helper._clear_confirmed(self)
+            self.match_id = None
+            self._chosen_loaded_for = None
+            self.shop_open, self._shop_intent = False, False
+            self._shop_until, self._shop_escape_suppressed = 0.0, False
+            self.shop_manual = False
+            self.shop_revision += 1
             self._offer_click = None
             self.last_card_click = None
             self.last_click = None
@@ -794,6 +1063,7 @@ class Helper(QObject):
                                       ["1018"])
             self.demo_t0 = time.time()
             threading.Thread(target=self._guard(self.demo_timeline), daemon=True).start()
+        Helper._sync_shop_visibility(self)
         self.refresh()
 
     def on_cards(self, cands):
@@ -853,6 +1123,10 @@ class Helper(QObject):
                     self.ocr.stats = {"n": 0, "cap": 0.0, "ocr": 0.0}
                 self.shop_revision += 1
                 self.shop_state, self.shop_manual, self.offer = False, False, None
+                self.shop_open, self._shop_intent = False, False
+                self._shop_until, self._shop_escape_suppressed = 0.0, False
+                self._shop_demo_override = False
+                Helper._sync_shop_visibility(self)
             if was is not None or not getattr(self, "_nongame", False):
                 self.bus.status.emit("game", "未在对局中", None)
             if was is not None:
@@ -861,6 +1135,15 @@ class Helper(QObject):
         if self.game_no == 0 or getattr(self, "_new_game_pending", False) or snap["time"] < self.prev_time - 5:
             self._new_game_pending = False
             self.chosen.clear()
+            Helper._clear_confirmed(self)
+            if self.game_no > 0:
+                # 真换局（含中间丢过 live 的情况）：旧对局 ID 作废，等客户端给新 ID。
+                # 首次启动 game_no == 0 时保留客户端已经给出的 ID，便于同一局重启恢复。
+                self.match_id = None
+            self._chosen_loaded_for = None
+            self.shop_open, self._shop_intent = False, False
+            self._shop_until, self._shop_escape_suppressed = 0.0, False
+            self.shop_manual, self._shop_demo_override = False, False
             self.game_no += 1
             self._gone = None
             self._offer_click = None
@@ -869,6 +1152,7 @@ class Helper(QObject):
             self.log("检测到新对局")
             self.note_layout()
         self.prev_time = snap["time"]
+        Helper._maybe_restore_chosen(self)
         for name in snap.get("events") or []:   # 记录对局里出现过的事件类型（排查用）
             if name not in self._seen_events:
                 self._seen_events.add(name)
@@ -887,7 +1171,98 @@ class Helper(QObject):
         h = self.data.hero(hid) if hid else None
         self.bus.status.emit("game", "对局中 · %s · %d:%02d" % (h["title"] if h else "英雄未识别", snap["time"] // 60,
                                                               snap["time"] % 60), True)
+        Helper._sync_shop_visibility(self)
         self.refresh()
+
+    # ------------------------------------------------------------ 已确认强化持久化
+    def on_match_id(self, game_id):
+        """客户端 session 里的对局 ID（主线程）。只用于恢复本机的已确认强化。"""
+        gid = str(game_id or "").strip()
+        if not gid or gid in ("0", "None"):
+            return
+        previous = getattr(self, "match_id", None)
+        if previous and previous != gid:
+            # 旧 ID → 新 ID：先清理上一局运行态，绝不把旧 chosen 写进新 ID。
+            Helper._clear_confirmed(self)
+            self.chosen[:] = []
+            self._gone = None
+            self._offer_click = None
+            self._maybe = None
+            self.last_card_click = None
+            self.offer = None
+            self.offer_hidden = False
+            self._chosen_loaded_for = None
+            self.log("对局 ID 改变：%s → %s，已清理上一局运行态" % (previous, gid))
+        elif not previous:
+            # 同一局里 ID 迟到：当前已确认的卡仍属于这一局，等读盘后合并，不能先写盘。
+            self._chosen_loaded_for = None
+            self.log("对局标识：%s（本机强化记录按此恢复）" % gid)
+        if gid == previous and self._chosen_loaded_for == gid:
+            return
+        self.match_id = gid
+        Helper._maybe_restore_chosen(self)
+
+    def _persist_chosen(self):
+        """把点击确认过的强化按区服+对局 ID 原子写入本机；猜测补记的不写入。"""
+        gid = getattr(self, "match_id", None)
+        if not gid:
+            return False
+        confirmed = getattr(self, "_chosen_confirmed", set())
+        ids = [a for a in self.chosen if a in confirmed]
+        with getattr(self, "_chosen_lock", threading.Lock()):
+            ok = save_chosen_record(getattr(self, "runtime_region", self.settings["region"]), gid, ids)
+        if ok:
+            self.log("已保存 %d 个已确认强化到本机（对局 %s）" % (len(ids), gid))
+        else:
+            self.log("已确认强化保存失败（对局 %s）" % gid)
+        return ok
+
+    def _mark_confirmed(self, aid):
+        confirmed = getattr(self, "_chosen_confirmed", None)
+        if confirmed is not None:
+            confirmed.add(aid)
+
+    def _discard_confirmed(self, aid):
+        confirmed = getattr(self, "_chosen_confirmed", None)
+        if confirmed is not None:
+            confirmed.discard(aid)
+
+    def _clear_confirmed(self):
+        confirmed = getattr(self, "_chosen_confirmed", None)
+        if confirmed is not None:
+            confirmed.clear()
+
+    def _maybe_restore_chosen(self):
+        """先按可信 ID+区服读盘，再合并同局等待 ID 期间新确认的卡；不写猜选、不跨局。"""
+        gid = getattr(self, "match_id", None)
+        if not gid or self.live is None or self._chosen_loaded_for == gid:
+            return False
+        record = load_chosen_record()
+        same_match = bool(record and record["region"] == getattr(self, "runtime_region", self.settings["region"])
+                          and record["game_id"] == str(gid))
+        restored = record["chosen"] if same_match else []
+        confirmed = getattr(self, "_chosen_confirmed", set())
+        pending = [a for a in self.chosen if a in confirmed]
+        merged = []
+        for aid in restored + pending:
+            if aid not in merged:
+                merged.append(aid)
+        self.chosen[:] = merged
+        self._chosen_confirmed = set(merged)
+        self._chosen_loaded_for = gid
+        if same_match and restored:
+            self.log("已恢复本机记录的 %d 个已确认强化（对局 %s，区服 %s）%s；"
+                     "从未记录或已撤销的卡无法找回" % (
+                         len(restored), gid, record["region"],
+                         "，并合并 ID 到位前新确认的 %d 个" % len(pending) if pending else ""))
+        elif pending:
+            self.log("对局 ID 已就绪，保存 ID 到位前确认的 %d 个强化（对局 %s）" % (len(pending), gid))
+        if merged:
+            Helper._persist_chosen(self)
+        self._sig = None
+        if self.offer:
+            self.refresh()
+        return bool(merged)
 
     def on_offer(self, hits):
         if hits:
@@ -901,12 +1276,16 @@ class Helper(QObject):
                     # 同一组强化又出现了：刚才是“收起”三选一去看战场，不是选择。撤销刚才的记录，重新显示推荐
                     if g[2] and g[2] in self.chosen:
                         self.chosen.remove(g[2])
+                        Helper._discard_confirmed(self, g[2])
+                        Helper._persist_chosen(self)
                         self.log("三选一重新展开，刚才只是收起：已撤销“%s”的选择记录" % self.data.augment_name(g[2]))
                     self._gone = None
                 elif g and len(g) > 3 and g[3] and not (frozenset(h["aid"] for h in hits) & g[0])                         and time.time() - g[1] < 90 and g[3] not in self.chosen:
-                    # 刚才判断为“收起”，但接着出现的是完全不同的一组：说明刚才其实选了。按最后点过的那张卡补记
+                    # 刚才判断为“收起”，但接着出现的是完全不同的一组：说明刚才其实选了。按最后点过的那张卡补记。
+                    # 这仍是“消失时”的推断，只参与本局评分，不写入跨启动记录。
                     self.chosen.append(g[3])
-                    self.log("三选一换成了新的一组，刚才其实是选择：补记“%s”" % self.data.augment_name(g[3]))
+                    self.log("三选一换成了新的一组，刚才其实是选择：补记“%s”（未点击确认，不写入跨启动记录）"
+                             % self.data.augment_name(g[3]))
                     self._gone = None
                 self.offer_t0 = time.time()
                 self._offer_click = None
@@ -978,8 +1357,9 @@ class Helper(QObject):
                 self.chosen.append(aid)
                 self.log("已记录选择：" + self.data.augment_name(aid))
                 self.toast.say("已记录选择：%s（可用撤销键撤销）" % self.data.augment_name(aid), rect, 3000)
-                return aid
-            return
+            Helper._mark_confirmed(self, aid)
+            Helper._persist_chosen(self)
+            return aid
         lc = self.last_click
         if not lc or lc[2] < getattr(self, "offer_t0", 0) or not 0 <= time.time() - lc[2] <= 8:
             self.log("没有捕捉到选择点击，未记录（可手动忽略）")
@@ -998,10 +1378,13 @@ class Helper(QObject):
             return
         rel = (lc[0] - rect[0]) / rect[2]
         pick = min(self.offer, key=lambda h: abs(h["cx"] - rel))
-        if abs(pick["cx"] - rel) < 0.2 and pick["aid"] not in self.chosen:
-            self.chosen.append(pick["aid"])
-            self.log("已记录选择：" + self.data.augment_name(pick["aid"]))
-            self.toast.say("已记录选择：%s（可用撤销键撤销）" % self.data.augment_name(pick["aid"]), rect, 3000)
+        if abs(pick["cx"] - rel) < 0.2:
+            if pick["aid"] not in self.chosen:
+                self.chosen.append(pick["aid"])
+                self.log("已记录选择：" + self.data.augment_name(pick["aid"]))
+                self.toast.say("已记录选择：%s（可用撤销键撤销）" % self.data.augment_name(pick["aid"]), rect, 3000)
+            Helper._mark_confirmed(self, pick["aid"])
+            Helper._persist_chosen(self)
             return pick["aid"]
         return None
 
@@ -1011,7 +1394,16 @@ class Helper(QObject):
         if fg != self._fg:
             self._fg = fg
             self._sig = None
+            Helper._sync_shop_visibility(self)
             self.refresh()
+
+    def _hide_side(self, preserve_lock=False):
+        """收起悬浮窗；隐藏全部面板（Ctrl+Alt+H）时保留解锁/拖动状态，恢复后还能继续拖。"""
+        locked = self.side.equipment_locked
+        self.side.dismiss()
+        if preserve_lock and self.side._mode == "shop":
+            self.side.equipment_locked = locked
+            self.side.lock_button.setText(ui.display_text("解锁" if locked else "锁定"))
 
     def refresh(self):
         if self.args.demo:
@@ -1028,7 +1420,7 @@ class Helper(QObject):
         if self.hidden_all or self.live is not None:
             self._preview_visible = False
         if self.hidden_all or self.live is None or not self._fg:
-            self.side.dismiss()
+            Helper._hide_side(self, preserve_lock=self.hidden_all)
             self._sig = None
             return
         hid, snap = self.hero_id, self.live
@@ -1066,28 +1458,27 @@ class Helper(QObject):
             winfx.key_down(self.vk_enter))
         edge = {k for k, v in down.items() if v and not self.prev_keys.get(k)}
         self.prev_keys = down
-        active = ((self.args.demo or winfx.foreground_is_game()) and self.live is not None
-                  and not self.control.settings_window.isActiveWindow())
-        allowed = active and not self.hidden_all and self.settings["show_shop_panel"] and not self.chatting
-        if not allowed:
-            self._shop_until = 0.0
+        fg = self.args.demo or winfx.foreground_is_game()
+        self._fg = fg
+        in_game = fg and self.live is not None
+        input_ok = in_game and not self.control.settings_window.isActiveWindow()
+        now = time.monotonic()
         if self.settings["shop_trigger_mode"] == "press":
-            now = time.monotonic()
-            if allowed and "shop" in edge:
+            if not input_ok or self.chatting or not self.settings["show_shop_panel"]:
+                self._shop_until = 0.0
+            if input_ok and not self.chatting and "shop" in edge:
                 self._shop_until = now + max(1, int(self.settings["shop_auto_hide_secs"]))
-            requested = now < getattr(self, "_shop_until", 0.0)
+            self._equip_hotkey_on = now < getattr(self, "_shop_until", 0.0)
         else:
-            requested = down.get("shop", False)
-        if not down.get("shop", False):
+            self._equip_hotkey_on = bool(down.get("shop"))
+        # Esc 之后要等商店键/出装键/Esc 都松开才允许重新显示，避免按住的键立刻把面板复活。
+        if not down.get("shop") and not down.get("_p") and not down.get("_esc"):
             self._shop_escape_suppressed = False
-        demo_visible = (self.args.demo and getattr(self, "_shop_demo_override", False)
-                        and self.live is not None and not self.hidden_all and self.settings["show_shop_panel"])
-        visible = not getattr(self, "_shop_escape_suppressed", False) and (demo_visible or
-                    (allowed and (requested or not self.side.equipment_locked)))
-        self.set_shop(bool(visible), "出装快捷键")
-        if not active:
+        if input_ok and not edge:
+            Helper._sync_shop_visibility(self)
             return
-        if not edge:
+        if not input_ok:
+            Helper._sync_shop_visibility(self)
             return
         if "augment" in edge:
             self.overview_manual = not self.overview_manual
@@ -1095,12 +1486,20 @@ class Helper(QObject):
             self.refresh()
         if "undo" in edge and self.chosen:
             gone = self.chosen.pop()
+            Helper._discard_confirmed(self, gone)
+            Helper._persist_chosen(self)
             self.toast.say("已撤销：%s" % self.data.augment_name(gone), winfx.game_rect() or winfx.screen_rect(), 2500)
             self._sig = None
             self.refresh()
+        if "manual" in edge and not self.chatting:
+            # 原版 Ctrl+Alt+S 的兼容手动覆盖：和 P 跟随、出装快捷键相互独立。
+            self.shop_manual = not self.shop_manual
+            self._shop_escape_suppressed = False
+            self._sig = None
+            self.log("手动%s出装面板" % ("显示" if self.shop_manual else "收起"))
         if "hide" in edge:
             self.hidden_all = not self.hidden_all
-            self.refresh()
+            self._sig = None
         if edge & {"bigger", "smaller", "dock_left", "dock_right"}:
             if "bigger" in edge or "smaller" in edge:
                 offer_active = self.side.isVisible() and self.side._mode == "offer"
@@ -1121,19 +1520,30 @@ class Helper(QObject):
                 self.cs.render()
             if self._preview_visible and self.side.isVisible():
                 self.side._last()
-            self.refresh()
             self.toast.say(msg, winfx.game_rect() or winfx.screen_rect(), 1800)
-        if (self.args.demo or winfx.foreground_is_game()) and self.live is not None:
+        if in_game:
             if "_enter" in edge:
                 self.chatting = not self.chatting   # 回车打开/发送聊天
             if "_esc" in edge:
                 self.chatting = False
                 self.set_shop(False, "Esc", source="escape")
+            if "_p" in edge and not any(k in edge for k in self.hk) and not self.chatting:
+                # P 是游戏自己的商店键：只切换“跟随意图”，真正的开关仍由画面基线确认。
+                self._request_shop("%s 键" % self.settings["shop_key"], from_key=True)
             if "_lb" in edge:
                 x, y = winfx.cursor_pos()
                 self.last_click = (x, y, time.time())
-                self.capture_offer_click(winfx.game_rect() or winfx.screen_rect(), self.last_click)
+                rect = winfx.game_rect() or winfx.screen_rect()
+                self.capture_offer_click(rect, self.last_click)
+                if not self.chatting and not self.offer and not self.shop_open and not self._shop_intent \
+                        and self.gold_zone(rect, self.last_click):
+                    self._request_shop("金币按钮")
                 self.vq.put("click")
+        if not down.get("shop") and not down.get("_p") and not down.get("_esc"):
+            self._shop_escape_suppressed = False
+        if self.settings["shop_trigger_mode"] == "press":
+            self._equip_hotkey_on = now < getattr(self, "_shop_until", 0.0)
+        Helper._sync_shop_visibility(self)
 
     def toast_async(self, text, rect):
         self.log(text)
@@ -1141,7 +1551,12 @@ class Helper(QObject):
 
     def refresh_shop_status(self):
         key = self.settings["hotkeys"]["shop"]
-        text = ("按一下 %s 显示出装，%d 秒后自动隐藏；再次按键重新计时" % (key, self.settings["shop_auto_hide_secs"])) if self.settings["shop_trigger_mode"] == "press" else "按住 %s 显示出装，松开隐藏" % key
+        manual = self.settings["hotkeys"].get("manual")
+        text = ("按一下 %s 显示出装，%d 秒后自动隐藏；再次按键重新计时"
+                % (key, self.settings["shop_auto_hide_secs"])) if self.settings["shop_trigger_mode"] == "press" \
+            else "按住 %s 显示出装，松开隐藏" % key
+        if manual:
+            text += "；P/金币按钮打开商店时自动跟随，%s 可手动覆盖" % manual
         self.bus.status.emit("shop", text + "；可在设置中更改", True)
 
     # ------------------------------------------------------------ 环境自检
@@ -1220,6 +1635,11 @@ class Helper(QObject):
                 time.sleep(0.1)
             fn()
 
+    def restart(self):
+        """用户显式点“保存并重启”时使用：先正常退出，主循环释放锁后再启动新进程。"""
+        self.restart_requested = True
+        self.quit()
+
     def quit(self):
         self.previews.stop()
         self.stop.set()
@@ -1262,6 +1682,11 @@ def order_cards(cands, data):
     return [(cid, tag, cid == best) for cid, tag in ranked]
 
 
+def needs_region_choice(settings, demo=False):
+    """首次真实启动才需要问区服；已记住或演示模式不弹窗，默认值本身不算用户选择。"""
+    return not demo and not bool(settings["region_chosen"])
+
+
 def run():
     ap = argparse.ArgumentParser()
     ap.add_argument("--demo", action="store_true", help="不连客户端，模拟一局完整流程")
@@ -1285,18 +1710,22 @@ def run():
         QMessageBox.information(None, "Hex Helper", "程序已经在运行（看看右下角托盘图标）。")
         return 0
     settings = config.Settings()
-    if not args.minimized and not args.demo:
+    if needs_region_choice(settings, args.demo):
+        # 首次真实启动只问一次；旧版本已保存的 CN/TW 已在 Settings 里迁移为“已选择”，不再弹窗。
         from PySide6.QtWidgets import QInputDialog
         picker = QInputDialog()
         picker.setWindowTitle(webutil.VERSION_TITLE)
-        picker.setLabelText("选择游戏服务器 ／ 選擇遊戲伺服器")
+        picker.setLabelText("选择游戏服务器 ／ 選擇遊戲伺服器\n"
+                            "国服使用简体译名；台服使用繁體譯名。之后可在设置页切换。")
         picker.setComboBoxItems(["国服 · 简体中文", "台服 · 繁體中文"])
         picker.setTextValue("台服 · 繁體中文" if settings["region"] == "TW" else "国服 · 简体中文")
         picker.setOkButtonText("启动 ／ 啟動")
         picker.setCancelButtonText("退出")
         if not picker.exec():
+            lock.unlock()
             return 0
         settings.set("region", "TW" if picker.textValue().startswith("台服") else "CN")
+        settings.set("region_chosen", True)
     ui.configure_region(settings["region"])
     h = Helper(qapp, args)
     if not args.minimized:
@@ -1304,4 +1733,14 @@ def run():
     h.load_data(force=args.refresh)
     code = qapp.exec()
     lock.unlock()
+    if getattr(h, "restart_requested", False):
+        # 必须等锁释放后再启动，否则新实例会被单实例锁挡住。
+        if config.FROZEN:
+            cmd = [sys.executable] + sys.argv[1:]
+        else:
+            cmd = [sys.executable, os.path.abspath(sys.argv[0])] + sys.argv[1:]
+        try:
+            subprocess.Popen(cmd, cwd=config.APP_DIR, close_fds=True)
+        except OSError as e:
+            logger.error("重启失败：%s", e)
     return code

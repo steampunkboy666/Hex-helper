@@ -1062,7 +1062,7 @@ class SidePanel(QWidget):
         if source == "opgg":
             label += " 梯队"
         self.header(lay, hid, "海克斯强化 · %s" % (hero["title"] if hero else "未识别英雄"),
-                    "已选 %d 个 &nbsp;|&nbsp; 强化数据 %s" % (len(ev["chosen"]), esc(label)))
+                    "本次评分已选 %d 个 &nbsp;|&nbsp; 强化数据 %s" % (len(ev["chosen"]), esc(label)))
         self._offer_build_reference = next(iter(d.builds(hid, 1)), None) if hid and ctx.settings["aug_notes"] else None
         self._n_opts = len(ev["options"])
         for i, option in enumerate(ev["options"]):
@@ -1091,8 +1091,10 @@ class SidePanel(QWidget):
         box.setStyleSheet("#opt{background:%s;border:1px solid %s;border-radius:9px;}" % (
             "rgba(230,192,104,0.09)" if best else "rgba(255,255,255,0.035)", GOLD if best else "#25404f"))
         outer = QVBoxLayout(box)
-        outer.setContentsMargins(S(12), S(10), S(12), S(10))
-        outer.setSpacing(S(8))
+        compact = bool(self._offer_compact)
+        outer.setContentsMargins(S(8 if compact else 12), S(6 if compact else 10),
+                                 S(8 if compact else 12), S(6 if compact else 10))
+        outer.setSpacing(S(4 if compact else 8))
         header = QHBoxLayout()
         header.setSpacing(S(8))
         pos = {1: "左", 2: "中", 3: "右"}[idx] if self._n_opts == 3 else "第%d张" % idx
@@ -1114,6 +1116,20 @@ class SidePanel(QWidget):
         outer.addLayout(metrics)
         if o.get("source") != "hero":
             outer.addWidget(lab("暂无该英雄统计 · 不参与推荐排序", S(10), DIM, wrap=True))
+        note = o.get("note") if ctx.settings["aug_notes"] else None
+        if compact:
+            # 空间不足时的紧凑行：保留套路、适配与关键组合，详细说明仍可在放大/详细版查看。
+            styles = " / ".join(esc(x) for x in note["styles"]) if note and note["styles"] else "通用"
+            text = "<span style='color:%s'>套路</span> %s · 适配%s" % (DIM, styles, esc(o.get("fit", "")))
+            ci = o.get("combo_info")
+            if ci:
+                need = [x for x in ci["others"] if x not in ci["have"]]
+                text += "<br><span style='color:%s'>组合</span> %s" % (
+                    GOLD, "已凑齐" if not need else "再拿 " + " ＋ ".join(esc(x) for x in need))
+            if note and note.get("warn"):
+                text += "<br><span style='color:%s'>⚠ %s</span>" % (YELLOW, esc(note["warn"]))
+            outer.addWidget(lab(text, S(11), TXT, wrap=True))
+            return box
         divider = QFrame()
         divider.setFrameShape(QFrame.HLine)
         divider.setStyleSheet("color:#29404a;")
@@ -1195,6 +1211,16 @@ class SidePanel(QWidget):
         fr.layout().activate()
         h = fr.layout().sizeHint().height()
         room = (float(self.ctx.settings["panel_bottom"]) - float(self.ctx.settings["panel_top"])) * self._lg[3]
+        if h > room and self._mode == "offer" and self.ctx.panel_scale > 1 and not self._offer_compact and self._last:
+            # 放大到 100% 以上、内容超高时先收紧内容（去掉说明行、缩小间距），仍超高才按比例缩字。
+            # 普通尺寸保持完整说明；这样 80%／140% 面板缩放得到的是可观察的不同尺寸，而不是两者都缩到同一个下限。
+            self._offer_compact = True
+            self._refit = True
+            try:
+                self._last()
+            finally:
+                self._refit = False
+            return
         if h > room and self._fit > 0.55 and self._last:  # 内容比可用高度高：按比例缩小后重排一次
             self._fit *= max(0.55, room / h)
             self._refit = True
@@ -1357,6 +1383,7 @@ class ControlWindow(QWidget):
     export_diag = Signal()
     report_bug = Signal()
     quit_requested = Signal()
+    restart_requested = Signal()
     setting_changed = Signal(str, object)
 
     def __init__(self, settings, hotkeys):
@@ -1479,8 +1506,8 @@ class ControlWindow(QWidget):
         home.addLayout(grid)
         home.addStretch(1)
         self.home_credits = lab(
-            "原作者：steampunk boy　·　"
-            "<a style='color:%s' href='https://github.com/steampunkboy666/Hex-helper'>原版开源仓库</a>" % GOLD,
+            "作者：steampunk boy　·　"
+            "<a style='color:%s' href='https://github.com/steampunkboy666/Hex-helper'>项目仓库</a>" % GOLD,
             10, DIM, wrap=True)
         self.home_credits.setOpenExternalLinks(True)
         self.home_credits.setTextInteractionFlags(Qt.TextBrowserInteraction)
@@ -1572,7 +1599,7 @@ class ControlWindow(QWidget):
         self.navigation = QListWidget()
         self.navigation.addItems([display_text(x) for x in ("首页", "选人参考", "出装推荐", "海克斯推荐", "赛后战报", "通用设置", "诊断与反馈", "关于")])
         side.addWidget(self.navigation, 1)
-        side.addWidget(lab("v%s · 本地修改版" % webutil.VERSION, 10, DIM))
+        side.addWidget(lab(webutil.VERSION_TITLE.removeprefix("Hex Helper "), 10, DIM))
         quit_button = QPushButton(display_text("退出程序"))
         quit_button.clicked.connect(self.quit_requested.emit)
         side.addWidget(quit_button)
@@ -1764,8 +1791,9 @@ class ControlWindow(QWidget):
         self.shop_press_button.clicked.connect(lambda: choose_trigger("press"))
         self.shop_timeout_spin.valueChanged.connect(lambda value: self.setting_changed.emit("shop_auto_hide_secs", value))
         note("出装推荐", "按住显示：松开即隐藏。按一下显示：到时自动隐藏，再按一次重新计时。解锁时保持显示，锁定后恢复所选方式。")
-        shortcuts("出装推荐", (("shop", "出装显示快捷键"),))
-        note("出装推荐", "点击面板右上角“解锁”后，面板持续显示，可拖动整个面板；再次锁定后恢复所选快捷键方式。")
+        shortcuts("出装推荐", (("shop", "出装显示快捷键"), ("manual", "手动显示／收起（兼容旧版）")))
+        note("出装推荐", "点击面板右上角“解锁”后，面板持续显示，可拖动整个面板；再次锁定后恢复所选快捷键方式。"
+                        "<br>P 或鼠标点金币打开游戏商店时，推荐会自动跟随商店；Esc 立即收起。")
         button("出装推荐", "重置出装面板位置", lambda: self.setting_changed.emit("equipment_position", None))
         option("海克斯推荐", "show_offer_panel", "显示强化推荐面板")
         lay = self.page_layouts["海克斯推荐"]
@@ -1796,6 +1824,8 @@ class ControlWindow(QWidget):
             row.addWidget(spin)
             lay.addLayout(row)
         shortcuts("海克斯推荐", (("augment", "强化速查"), ("undo", "撤销上次强化记录")))
+        note("海克斯推荐", "面板里的“已选”就是本次评分实际使用的强化。只保存点击确认过的记录，按对局 ID 和区服区分；"
+                          "从未记录或已经撤销的强化无法找回。")
         note("海克斯推荐", "综合分＝单项基础分＋组合加分＋关键词联动分，不是预测胜率。完整组合胜率是历史统计，不代表当前选项的获胜概率。")
         option("赛后战报", "post_game_report", "对局结束后显示并保存战报")
         note("赛后战报", "客户端提供结算数据后，展示参团、伤害、承伤和治疗等表现。")
@@ -1808,6 +1838,23 @@ class ControlWindow(QWidget):
         lay = self.page_layouts["通用设置"]
         option("通用设置", "overlay_safe", "防闪烁模式（推荐开启）")
         note("通用设置", "开启：使用不透明背景，减少部分显卡和动态刷新率环境下的闪烁。<br>关闭：使用半透明背景。切换立即生效；若出现闪烁，请重新开启。")
+        lay.addWidget(section_title(Ctx0, "游戏区服"))
+        row = QHBoxLayout()
+        row.addWidget(lab("当前区服", 12, TXT), 1)
+        self.region_combo = QComboBox()
+        self.region_combo.addItem(display_text("国服 · 简体中文"), "CN")
+        self.region_combo.addItem(display_text("台服 · 繁體中文"), "TW")
+        self.region_combo.setCurrentIndex(1 if settings["region"] == "TW" else 0)
+        row.addWidget(self.region_combo)
+        lay.addLayout(row)
+        note("通用设置", "国服：使用国服官方简体译名，系统 OCR 识别简体中文。"
+                        "<br>台服：使用台服官方繁體譯名，系统 OCR 识别繁體中文；胜率沿用数据站共用样本。"
+                        "<br>切换后会先保存选择；数据源、译名和 OCR 需要重启程序才会按新区服加载。")
+        self.region_combo.currentIndexChanged.connect(
+            lambda index: self.setting_changed.emit("region", self.region_combo.itemData(index)))
+        button("通用设置", "保存并重启程序", lambda: self.restart_requested.emit())
+        option("通用设置", "check_update", "启动时提示正式版更新")
+        note("通用设置", "检查的是作者 steampunk boy 的正式版发布页；只显示提示链接，不会自动下载或安装。")
         button("通用设置", "面板换边", self.toggle_side.emit)
         row = QHBoxLayout()
         for text, delta in (("面板缩小", -0.1), ("面板放大", 0.1)):
@@ -1843,8 +1890,8 @@ class ControlWindow(QWidget):
         self.log.setMaximumBlockCount(300)
         self.log.setMinimumHeight(150)
         lay.addWidget(self.log)
-        note("关于", "Hex Helper %s · 本地修改版" % webutil.VERSION)
-        note("关于", "原作者：steampunk boy。当前本地版本包含界面与交互调整。")
+        note("关于", webutil.VERSION_TITLE)
+        note("关于", "作者：steampunk boy。感谢参与界面、打包和强化记录改进的贡献者。")
         about = lab("<a href='https://github.com/steampunkboy666/Hex-helper'>查看原项目 GitHub</a>", 12, GOLD)
         about.setOpenExternalLinks(True)
         self.page_layouts["关于"].addWidget(about)
