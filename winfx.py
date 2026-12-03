@@ -144,9 +144,11 @@ def foreground_is_game():
 def overlay_style(hwnd, click_through=True, exclude_capture=False):
     """悬浮窗：不抢焦点、不出现在任务栏；可选点击穿透、不被截屏。"""
     hwnd = wt.HWND(int(hwnd))
-    ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE) | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED
+    ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE) | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
     if click_through:
-        ex |= WS_EX_TRANSPARENT
+        ex |= WS_EX_TRANSPARENT | WS_EX_LAYERED
+    else:
+        ex &= ~WS_EX_TRANSPARENT
     user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex)
     if exclude_capture:
         user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)

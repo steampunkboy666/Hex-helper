@@ -29,18 +29,28 @@ LOG_PATH = os.path.join(DATA_DIR, "helper.log")
 DEFAULTS = {
     "region": "CN",
     "feedback_url": "https://hex-helper-feedback.aram-helper.workers.dev/v1/feedback",
+    "equipment_position": None,  # Relative position within available game-window space
     "dock_side": "right",        # 对局内面板停靠在游戏画面的 left / right
     "offer_scale": 1.0,          # 强化推荐面板的独立缩放
     "ui_scale": 1.0,             # 面板缩放
     "panel_opacity": 0.93,
     "overlay_safe": True,        # 防闪烁模式：面板不透明、不用“截屏排除”、三选一期间几乎不读屏幕
                                  #（开启显卡动态刷新率 G-Sync/FreeSync 时，半透明悬浮窗 + 频繁读屏容易闪屏甚至驱动重置）
+    "offer_display_mode": "simple",
     "offer_panel_secs": 25,      # 三选一推荐面板显示多少秒后自动收起（0 = 一直显示）；刷新出新选项会重新显示
-    "check_update": True,        # 启动时到 GitHub 查一次有没有新版本（只提示，不会自动下载）
+    "check_update": False,        # 启动时到 GitHub 查一次有没有新版本（只提示，不会自动下载）
     "aug_notes": True,           # 三选一每张强化写明适合的套路、和已选强化的联动、配套出装
+    "shop_trigger_mode": "hold",
+    "shop_auto_hide_secs": 8,
+    "shop_display_mode": "simple",
+    "shop_simple_build_count": 3,
+    "shop_original_build_count": 3,
+    "shop_simple_purchase_status": False,
+    "shop_original_purchase_status": True,
     "preset": "standard",        # 面板信息量：standard 标准 / lite 精简（只留最关键的几行）
+    "champ_expand_mode": "single",
     "show_champ_select": True,   # 选人时显示英雄推荐卡片
-    "show_shop_panel": True,     # 打开商店时显示出装面板
+    "show_shop_panel": True,     # 按住出装显示键时显示面板
     "show_offer_panel": True,    # 海克斯三选一时显示推荐面板
     "import_item_set": True,     # 选人时把推荐出装写入客户端的装备推荐页（只增删本程序自己的那一页；控制台可关闭）
     "post_game_report": True,    # 对局结束后弹出战报卡并保存图片（data/reports；控制台可关闭）
@@ -52,7 +62,7 @@ DEFAULTS = {
     "include_teammates": False,  # 选人阶段把队友英雄也列出来
     "any_mode": False,           # 非大乱斗也显示
     # 组合键，避免和游戏内按键冲突（游戏里几乎没有 Ctrl+Alt 组合）
-    "hotkeys": {"shop": "Ctrl+Alt+S", "augment": "Ctrl+Alt+A", "undo": "Ctrl+Alt+Z", "hide": "Ctrl+Alt+H",
+    "hotkeys": {"shop": "TAB", "augment": "Ctrl+Alt+A", "undo": "Ctrl+Alt+Z", "hide": "Ctrl+Alt+H",
                 "bigger": "Ctrl+Alt+]", "smaller": "Ctrl+Alt+[", "dock_left": "Ctrl+Alt+,", "dock_right": "Ctrl+Alt+."},
 }
 
@@ -66,10 +76,13 @@ class Settings:
                 saved = json.load(f)
             for k, val in saved.items():
                 if k == "hotkeys" and isinstance(val, dict):
-                    old = {"F6", "F7", "F8", "F9", "F10"}  # 旧版默认的单键快捷键与游戏按键冲突，自动换成新默认
-                    self.v["hotkeys"].update({a: b for a, b in val.items() if a in self.v["hotkeys"] and b not in old})
+                    self.v["hotkeys"].update({a: b for a, b in val.items() if a in self.v["hotkeys"] and not (a == "shop" and b == "Ctrl+Alt+S")})
                 elif k in DEFAULTS:
                     self.v[k] = val
+            for mode in ("simple", "original"):
+                key = "shop_" + mode + "_build_count"
+                if key not in saved:
+                    self.v[key] = 3
         except (OSError, ValueError):
             pass
 
