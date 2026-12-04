@@ -57,6 +57,50 @@ class OfferCompactLayoutTests(unittest.TestCase):
                 self.assertGreater(large_w, small_w, (mode, observed))
                 self.assertGreater(large_u, small_u, (mode, observed))
 
+    def test_detailed_offer_keeps_each_card_visible_after_enlarging(self):
+        data, hid, ev = make_case()
+        settings = config.Settings()
+        settings.v.update(
+            ui_scale=1.0, offer_display_mode="detailed", aug_notes=True,
+            panel_top=0.06, panel_bottom=0.58,
+        )
+        options = []
+        for row in ev["options"]:
+            options.append(dict(
+                row, combo_info={"others": ["组合选项"], "have": [], "winRate": 0.55, "games": 20},
+                follow=[{"name": "后续选择", "rarity": 0}],
+                note={
+                    "styles": ["测试路线"], "links": ["联动说明"], "warn": "",
+                    "build": {"label": "推荐套路", "items": ["测试装备"], "winRate": 0.52},
+                },
+            ))
+        self.assertGreaterEqual(len(options), 4)
+        panel = ui.SidePanel(ui.Ctx(data, ui.ImageLoader(config.CACHE_DIR), settings))
+        try:
+            for w, h, dpr in ((1920, 1080, 1.0), (1024, 576, 1.25)):
+                rect = (0, 0, w, h)
+                screen = {"x": 0, "y": 0, "w": w, "h": h, "dpr": dpr, "avail": rect}
+                with patch.object(ui, "logical_game", return_value=(screen, rect)), \
+                        patch("winfx.overlay_style"), patch("winfx.raise_topmost"):
+                    for count in (3, 4):
+                        for scale in (1.0, 1.1, 1.4, 1.8, 1.0):
+                            with self.subTest(rect=rect, scale=scale, options=count):
+                                settings.v["offer_scale"] = scale
+                                panel.show_offer(hid, dict(ev, options=options[:count]), rect)
+                                cards = [child for child in panel.frame.findChildren(ui.QFrame)
+                                         if child.objectName() == "opt"]
+                                self.assertEqual(len(cards), count)
+                                for card in cards:
+                                    labels = card.findChildren(QLabel)
+                                    text = "\n".join(label.text() for label in labels)
+                                    for marker in ("胜率", "单项", "组合选项", "适配", "联动说明", "测试装备", "后续选择"):
+                                        self.assertIn(marker, text)
+                                    for label in labels:
+                                        self.assertGreaterEqual(label.height(), label.heightForWidth(label.width()))
+                                self.assertLessEqual(panel.y() + panel.height(), round(h * settings["panel_bottom"]))
+        finally:
+            panel.dismiss()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

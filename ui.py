@@ -899,12 +899,22 @@ class SidePanel(QWidget):
         # Tolerate subpixel differences for other modes so symmetric space cannot flip sides.
         side = pref if mode == "shop" or free[pref] >= 0.8 * wanted_w or free[pref] >= free[other] - 1.0 else other
         self._side = side
-        k = max(0.55, min(want, free[side] / (base_width * ui))) if free[side] > 0 else 0.55
+        detailed = mode == "offer" and self.ctx.settings["offer_display_mode"] == "detailed"
+        if detailed and free[side] > 0:
+            # 字体和面板宽度各自受空间限制，窗口已用满一侧时避免字号反复放大再缩小。
+            k = min(want, max(0.65, free[side] / base_width) / ui)
+        else:
+            k = max(0.55, min(want, free[side] / (base_width * ui))) if free[side] > 0 else 0.55
         self.ctx.auto = k * self._fit
         S = self.ctx.S
         a = int(255 * float(self.ctx.settings["panel_opacity"]))
         self.frame = PanelFrame(a, self.safe)  # 无父控件、不显示：只用来排版和渲染
-        self.frame.setFixedWidth(S(300 if mode == "shop" and self.ctx.settings["shop_display_mode"] != "original" else base_width))
+        if detailed and free[side] > 0:
+            # 缩小文字以适应高度时，保留可用宽度，避免说明被挤成更多行。
+            width = max(1, min(round(base_width * ui * k), int(free[side])))
+        else:
+            width = S(300 if mode == "shop" and self.ctx.settings["shop_display_mode"] != "original" else base_width)
+        self.frame.setFixedWidth(width)
         lay = QVBoxLayout(self.frame)
         lay.setContentsMargins(S(12), S(10), S(12), S(10))
         lay.setSpacing(S(3))
@@ -922,7 +932,7 @@ class SidePanel(QWidget):
             return
         fr = self.frame
         fr.layout().activate()
-        fr.resize(fr.width(), fr.layout().sizeHint().height())
+        fr.resize(fr.width(), self._frame_height())
         dpr = self._dpr
         pm = QPixmap(int(fr.width() * dpr), int(fr.height() * dpr))
         pm.setDevicePixelRatio(dpr)
@@ -1205,24 +1215,30 @@ class SidePanel(QWidget):
                 lay.addWidget(lab(aug_line(ctx, rows), S(11), TXT, wrap=True))
         self._place(game_rect)
 
+    def _frame_height(self):
+        lay = self.frame.layout()
+        if self._mode == "offer" and self.ctx.settings["offer_display_mode"] == "detailed":
+            height = lay.heightForWidth(self.frame.width())
+            if height >= 0:
+                return height
+        return lay.sizeHint().height()
+
     def _place(self, rect):
         self._rect = rect
         fr = self.frame
         fr.layout().activate()
-        h = fr.layout().sizeHint().height()
+        h = self._frame_height()
         room = (float(self.ctx.settings["panel_bottom"]) - float(self.ctx.settings["panel_top"])) * self._lg[3]
-        if h > room and self._mode == "offer" and self.ctx.panel_scale > 1 and not self._offer_compact and self._last:
-            # 放大到 100% 以上、内容超高时先收紧内容（去掉说明行、缩小间距），仍超高才按比例缩字。
-            # 普通尺寸保持完整说明；这样 80%／140% 面板缩放得到的是可观察的不同尺寸，而不是两者都缩到同一个下限。
-            self._offer_compact = True
-            self._refit = True
-            try:
-                self._last()
-            finally:
-                self._refit = False
-            return
-        if h > room and self._fit > 0.55 and self._last:  # 内容比可用高度高：按比例缩小后重排一次
-            self._fit *= max(0.55, room / h)
+        detailed = self._mode == "offer" and self.ctx.settings["offer_display_mode"] == "detailed"
+        if h > room and self._last:
+            if self._mode == "offer" and (detailed or self.ctx.panel_scale > 1) and not self._offer_compact:
+                self._offer_compact = True
+            elif self._fit > (0.25 if detailed else 0.55):
+                ratio = room / h
+                self._fit *= max(0.55, min(0.96, ratio) if detailed else ratio)
+            else:
+                self._present()
+                return
             self._refit = True
             try:
                 self._last()
