@@ -6,11 +6,11 @@ Windows 桌面助手，适用于英雄联盟海克斯大乱斗（ARAM Mayhem）�
 
 **[下载最新正式版](https://github.com/steampunkboy666/Hex-helper/releases/latest)**　·　[版本记录](https://github.com/steampunkboy666/Hex-helper/releases)　·　[反馈问题](https://github.com/steampunkboy666/Hex-helper/issues/new/choose)
 
-## 最新正式版 v1.5.0
+## 最新正式版 v1.6.0
 
-支持国服和台服官方简繁译名，内置离线 OCR，覆盖三选一和四选一。出装推荐随商店显示，已确认的强化可在同一局重启后恢复。分类设置提供各功能的独立预览。
+客户端采用深蓝金界面，设置按用途分组。宽窗口可在右侧预览出装、强化三选一和四选一，也可切换为浮窗预览。出装与强化面板分别设有 60%–180% 缩放控件。简洁版和详细版强化推荐均在放大后保留搭配说明，并按照屏幕可用空间换行。
 
-商店状态切换、同局重启和区服记忆已通过回归测试，OCR 已用国服实机截图和双区四卡样图验证。鼠标关店、真实 Maestro 场景和台服整局仍在收集实测反馈。感谢 [PR #1](https://github.com/steampunkboy666/Hex-helper/pull/1)、[PR #2](https://github.com/steampunkboy666/Hex-helper/pull/2) 和 [PR #3](https://github.com/steampunkboy666/Hex-helper/pull/3) 对强化记录、打包和界面的贡献。
+支持国服和台服官方简繁译名，内置离线 OCR。出装推荐随商店显示，已确认的强化可在同一局重启后恢复。感谢 [PR #1](https://github.com/steampunkboy666/Hex-helper/pull/1)、[PR #2](https://github.com/steampunkboy666/Hex-helper/pull/2) 和 [PR #3](https://github.com/steampunkboy666/Hex-helper/pull/3) 对强化记录、打包和界面的贡献。
 
 ## 开始使用
 
@@ -25,7 +25,7 @@ Windows 桌面助手，适用于英雄联盟海克斯大乱斗（ARAM Mayhem）�
 | 阶段 | 你会看到什么 |
 | --- | --- |
 | **选择英雄** | 当前英雄和板凳席英雄的梯队、胜率、排名、装备和强化建议。面板靠近客户端边缘摆放，优先显示缓存，并标出更新时间。 |
-| **打开商店** | 三件高胜率非鞋装备、三套非鞋核心出装，以及已拥有、可购买或还差多少金币。关闭商店后，助手复查画面并收起推荐。开启导入后，可在客户端的「Hex Helper · 英雄名」配装页中查看，鞋子单独列出。 |
+| **打开商店** | 三件高胜率非鞋装备、三套非鞋核心出装，以及已拥有、可购买或还差多少金币。关闭商店后，助手复查画面并收起推荐。「出装推荐」页可独立调整面板大小。开启导入后，可在客户端的「Hex Helper · 英雄名」配装页中查看，鞋子单独列出。 |
 | **选择强化** | 支持三选一和四选一。助手结合英雄单项统计、已选强化组合和描述中的联动给出推荐顺序，并提示后续可搭配的强化。强化推荐可在控制台单独缩放。 |
 | **对局结束** | 客户端提供结算数据后，战报卡展示参团、伤害、承伤和治疗等表现，并保存到 `data/reports/`。 |
 

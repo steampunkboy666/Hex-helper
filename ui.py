@@ -10,7 +10,8 @@ from PySide6.QtCore import QObject, QPoint, QRectF, Qt, QTimer, Signal, QUrl
 from PySide6.QtGui import (QBrush, QColor, QFont, QGuiApplication, QIcon, QLinearGradient, QPainter,
                            QPainterPath, QPen, QPixmap, QRegion, QKeySequence, QDesktopServices)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QMenu,
-                               QPlainTextEdit, QPushButton, QKeySequenceEdit, QScrollArea, QListWidget, QStackedWidget, QLayout, QButtonGroup, QSpinBox, QSystemTrayIcon, QVBoxLayout, QWidget)
+                               QPlainTextEdit, QPushButton, QKeySequenceEdit, QScrollArea, QListWidget, QListWidgetItem,
+                               QStackedWidget, QLayout, QButtonGroup, QSlider, QSpinBox, QSystemTrayIcon, QVBoxLayout, QWidget)
 
 import advisor
 import report
@@ -751,6 +752,7 @@ class SidePanel(QWidget):
         if not self.safe:
             self.setAttribute(Qt.WA_TranslucentBackground)
         self.frame, self._pm, self._digest, self._rect, self._pos = None, None, None, None, None
+        self.preview_sink = None
         self._styled = False
         self._offer_compact = False
         self._fit, self._last, self._refit, self._mode = 1.0, None, False, "shop"
@@ -768,7 +770,11 @@ class SidePanel(QWidget):
         self.lock_button.clicked.connect(self.toggle_equipment_lock)
         self._later = QTimer(self, singleShot=True, interval=150)
         self._later.timeout.connect(self._present)
-        ctx.loader.loaded.connect(lambda *_: self._later.start() if self.isVisible() else None)  # 图片陆续到达 → 合并重绘
+        ctx.loader.loaded.connect(self._image_loaded)
+
+    def _image_loaded(self, _url):
+        if self.isVisible() or self.preview_sink:
+            self._later.start()
 
     def set_safe_mode(self, enabled):
         """重建原生句柄以切换透明背景，保留锁定状态与已保存的位置。"""
@@ -887,10 +893,12 @@ class SidePanel(QWidget):
         xl = min(ext[0], 0.5 - half) if ext[0] is not None else 0.5 - half
         xr = max(ext[1], 0.5 + half) if ext[1] is not None else 0.5 + half
         free = {"left": xl * w - self.MARGIN, "right": (1 - xr) * w - self.MARGIN}
-        self.ctx.panel_scale = float(self.ctx.settings["offer_scale"]) if mode == "offer" else 1.0
-        ui = float(self.ctx.settings["ui_scale"]) * self.ctx.panel_scale
+        scale_key = {"offer": "offer_scale", "shop": "shop_scale"}.get(mode)
+        self.ctx.panel_scale = float(self.ctx.settings[scale_key]) if scale_key else 1.0
+        global_scale = float(self.ctx.settings["ui_scale"])
+        ui = global_scale * self.ctx.panel_scale
         want = auto_scale(h) * self.BIGGER
-        base_width = self.BASE_W
+        base_width = 300 if mode == "shop" and self.ctx.settings["shop_display_mode"] != "original" else self.BASE_W
         wanted_w = base_width * ui * want
         pref = self.ctx.settings["dock_side"]
         other = "left" if pref == "right" else "right"
@@ -899,21 +907,24 @@ class SidePanel(QWidget):
         # Tolerate subpixel differences for other modes so symmetric space cannot flip sides.
         side = pref if mode == "shop" or free[pref] >= 0.8 * wanted_w or free[pref] >= free[other] - 1.0 else other
         self._side = side
-        detailed = mode == "offer" and self.ctx.settings["offer_display_mode"] == "detailed"
-        if detailed and free[side] > 0:
+        if mode == "offer" and free[side] > 0:
             # 字体和面板宽度各自受空间限制，窗口已用满一侧时避免字号反复放大再缩小。
             k = min(want, max(0.65, free[side] / base_width) / ui)
+        elif mode == "shop":
+            # 以原有停靠尺寸为 100%，独立缩放只受游戏边界和可用高度约束。
+            normal = max(0.55, min(want, free[side] / (self.BASE_W * global_scale)))
+            k = min(normal, max(1, w - 2 * self.MARGIN) / (base_width * ui))
         else:
             k = max(0.55, min(want, free[side] / (base_width * ui))) if free[side] > 0 else 0.55
         self.ctx.auto = k * self._fit
         S = self.ctx.S
         a = int(255 * float(self.ctx.settings["panel_opacity"]))
         self.frame = PanelFrame(a, self.safe)  # 无父控件、不显示：只用来排版和渲染
-        if detailed and free[side] > 0:
+        if mode == "offer" and free[side] > 0:
             # 缩小文字以适应高度时，保留可用宽度，避免说明被挤成更多行。
             width = max(1, min(round(base_width * ui * k), int(free[side])))
         else:
-            width = S(300 if mode == "shop" and self.ctx.settings["shop_display_mode"] != "original" else base_width)
+            width = S(base_width)
         self.frame.setFixedWidth(width)
         lay = QVBoxLayout(self.frame)
         lay.setContentsMargins(S(12), S(10), S(12), S(10))
@@ -939,9 +950,12 @@ class SidePanel(QWidget):
         pm.fill(QColor(8, 16, 24) if self.safe else Qt.transparent)
         fr.render(pm, QPoint(), QRegion(), QWidget.RenderFlag.DrawChildren)  # 不画窗口底色：圆角外保持透明
         digest = hashlib.md5(bytes(pm.toImage().constBits())).digest() + bytes(self._side, "ascii") + repr((self._lg, self.ctx.settings["equipment_position"] if self._mode == "shop" else None)).encode("ascii")
-        if digest == self._digest and self.isVisible():
+        if digest == self._digest and (self.isVisible() or self.preview_sink):
             return
         self._digest, self._pm = digest, pm
+        if self.preview_sink:
+            self.preview_sink(pm)
+            return
         size = fr.size()
         if self.size() != size:
             self.setFixedSize(size)
@@ -1109,14 +1123,15 @@ class SidePanel(QWidget):
         header.setSpacing(S(8))
         pos = {1: "左", 2: "中", 3: "右"}[idx] if self._n_opts == 3 else "第%d张" % idx
         header.addWidget(lab(pos, S(11), DIM), 0, Qt.AlignVCenter)
-        header.addWidget(PixLabel(ctx, o.get("icon"), S(30), S(30), 6, RARITY_COL[o["rarity"]]))
+        icon_size = S(24 if compact else 30)
+        header.addWidget(PixLabel(ctx, o.get("icon"), icon_size, icon_size, 6, RARITY_COL[o["rarity"]]))
         header.addWidget(lab("<b>%s</b> <span style='color:%s'>%s</span>" % (
             esc(o["name"]), RARITY_COL[o["rarity"]], o["rname"]), S(13), TXT, wrap=True), 1)
         badge = "★ 首选" if best else "第%d选" % o["order"] if o.get("order") else "暂无排名"
         header.addWidget(lab(badge, S(12), GOLD if best else DIM, best))
         outer.addLayout(header)
         metrics = QHBoxLayout()
-        metrics.setSpacing(S(14))
+        metrics.setSpacing(S(8 if compact else 14))
         metrics.addWidget(lab(tier_text(o.get("tier")), S(18), TIER_COL.get(o.get("tier"), DIM), True))
         winrate = "%.1f%%" % (o["wr"] * 100) if o.get("wr") is not None else "—"
         metrics.addWidget(lab("<span style='font-size:%dpx;color:%s'>胜率</span> <b>%s</b>" % (S(10), DIM, winrate), S(18), GREEN if (o.get("wr") or 0) >= .5 else DIM))
@@ -1126,28 +1141,15 @@ class SidePanel(QWidget):
         outer.addLayout(metrics)
         if o.get("source") != "hero":
             outer.addWidget(lab("暂无该英雄统计 · 不参与推荐排序", S(10), DIM, wrap=True))
-        note = o.get("note") if ctx.settings["aug_notes"] else None
-        if compact:
-            # 空间不足时的紧凑行：保留套路、适配与关键组合，详细说明仍可在放大/详细版查看。
-            styles = " / ".join(esc(x) for x in note["styles"]) if note and note["styles"] else "通用"
-            text = "<span style='color:%s'>套路</span> %s · 适配%s" % (DIM, styles, esc(o.get("fit", "")))
-            ci = o.get("combo_info")
-            if ci:
-                need = [x for x in ci["others"] if x not in ci["have"]]
-                text += "<br><span style='color:%s'>组合</span> %s" % (
-                    GOLD, "已凑齐" if not need else "再拿 " + " ＋ ".join(esc(x) for x in need))
-            if note and note.get("warn"):
-                text += "<br><span style='color:%s'>⚠ %s</span>" % (YELLOW, esc(note["warn"]))
-            outer.addWidget(lab(text, S(11), TXT, wrap=True))
-            return box
-        divider = QFrame()
-        divider.setFrameShape(QFrame.HLine)
-        divider.setStyleSheet("color:#29404a;")
-        outer.addWidget(divider)
+        if not compact:
+            divider = QFrame()
+            divider.setFrameShape(QFrame.HLine)
+            divider.setStyleSheet("color:#29404a;")
+            outer.addWidget(divider)
         advice = QVBoxLayout()
-        advice.setSpacing(S(4))
+        advice.setSpacing(S(1 if compact else 4))
         def line(title, text, color=TXT):
-            advice.addWidget(lab("<span style='color:%s'>%s</span>　%s" % (DIM, title, text), S(11), color, wrap=True, width=S(322)))
+            advice.addWidget(lab("<span style='color:%s'>%s</span>　%s" % (DIM, title, text), S(11), color, wrap=True))
         note = o.get("note") if ctx.settings["aug_notes"] else None
         fc = {"高": GREEN, "中": GOLD, "一般": DIM}.get(o.get("fit"), DIM)
         styles = " / ".join(esc(x) for x in note["styles"]) if note and note["styles"] else "通用"
@@ -1176,11 +1178,17 @@ class SidePanel(QWidget):
                     line("出装参考", "暂无完整出装数据", DIM)
         else:
             line("适配", esc(o["fit_reason"]), fc)
-        if o.get("follow"):
+        if o.get("follow") and compact:
+            choices = ("<span style='color:%s'>%s%s</span>" % (
+                RARITY_COL[item["rarity"]], esc(item["name"]), "（组合）" if item.get("combo_mate") else ""
+            ) for item in o["follow"])
+            line("后续搭配", " · ".join(choices), DIM)
+        elif o.get("follow"):
             advice.addWidget(lab("后续搭配", S(10), DIM))
             follow = QHBoxLayout()
             follow.setSpacing(S(10))
             used = 0
+            chip_room = self.frame.width() - S(48)
             for item in o["follow"]:
                 chip = QWidget()
                 cell = QHBoxLayout(chip)
@@ -1189,7 +1197,7 @@ class SidePanel(QWidget):
                 cell.addWidget(PixLabel(ctx, item.get("icon"), S(20), S(20), 4))
                 cell.addWidget(lab(esc(item["name"]) + (" · 组合" if item.get("combo_mate") else ""), S(10), RARITY_COL[item["rarity"]]))
                 width = chip.sizeHint().width()
-                if used and used + S(10) + width > S(322):
+                if used and used + S(10) + width > chip_room:
                     follow.addStretch()
                     advice.addLayout(follow)
                     follow = QHBoxLayout()
@@ -1217,7 +1225,7 @@ class SidePanel(QWidget):
 
     def _frame_height(self):
         lay = self.frame.layout()
-        if self._mode == "offer" and self.ctx.settings["offer_display_mode"] == "detailed":
+        if self._mode == "offer":
             height = lay.heightForWidth(self.frame.width())
             if height >= 0:
                 return height
@@ -1229,13 +1237,13 @@ class SidePanel(QWidget):
         fr.layout().activate()
         h = self._frame_height()
         room = (float(self.ctx.settings["panel_bottom"]) - float(self.ctx.settings["panel_top"])) * self._lg[3]
-        detailed = self._mode == "offer" and self.ctx.settings["offer_display_mode"] == "detailed"
+        offer_mode = self._mode == "offer"
         if h > room and self._last:
-            if self._mode == "offer" and (detailed or self.ctx.panel_scale > 1) and not self._offer_compact:
+            if offer_mode and not self._offer_compact:
                 self._offer_compact = True
-            elif self._fit > (0.25 if detailed else 0.55):
+            elif self._fit > (0.25 if offer_mode else 0.55):
                 ratio = room / h
-                self._fit *= max(0.55, min(0.96, ratio) if detailed else ratio)
+                self._fit *= max(0.55, min(0.96, ratio) if offer_mode else ratio)
             else:
                 self._present()
                 return
@@ -1389,11 +1397,38 @@ def make_icon():
     return QIcon(pm)
 
 
+class SettingSwitch(QCheckBox):
+    """Paint a switch while retaining the native checkbox's input and state."""
+
+    def __init__(self, label):
+        super().__init__()
+        self.setAccessibleName(label)
+        self.setToolTip(label)
+        self.setFixedSize(40, 24)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def paintEvent(self, _):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        checked = self.isChecked()
+        painter.setPen(QPen(QColor("#f1c574" if checked or self.hasFocus() else "#476075"), 1))
+        painter.setBrush(QColor("#f1c574" if checked else "#142432"))
+        painter.drawRoundedRect(QRectF(1, 2, 38, 20), 10, 10)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#282015" if checked else "#a1b5c4"))
+        painter.drawEllipse(QRectF(21 if checked else 5, 5, 14, 14))
+
+    def hitButton(self, position):
+        return self.rect().contains(position)
+
+
 class ControlWindow(QWidget):
     toggle_side = Signal()
     scale_changed = Signal(float)
     preview = Signal()
     preview_requested = Signal(str)
+    preview_dismissed = Signal()
+    float_preview_requested = Signal(str)
     refresh_data = Signal()
     run_check = Signal()
     export_diag = Signal()
@@ -1401,30 +1436,48 @@ class ControlWindow(QWidget):
     quit_requested = Signal()
     restart_requested = Signal()
     setting_changed = Signal(str, object)
+    PREVIEW_PAGES = {"shop": 2, "offer3": 3, "offer4": 3}
 
     def __init__(self, settings, hotkeys):
         super().__init__()
         self.setWindowTitle(display_text(webutil.VERSION_TITLE))
         self.setWindowIcon(make_icon())
-        self.resize(900, 640)
         self.setMinimumSize(760, 520)
-        self.setStyleSheet("QWidget{background:#0c1a24;color:%s;font-family:'%s';font-size:13px;}"
-                           "QPushButton{background:#17303e;border:1px solid #2c4a5a;border-radius:7px;padding:8px 14px;}"
-                           "QPushButton:hover{background:#1f4152;border-color:%s;}"
-                           "QPushButton#primary{background:#e6c068;color:#101c24;font-weight:bold;}"
-                           "QPushButton#tray{border:none;background:transparent;color:#8da3b0;}"
-                           "QListWidget{background:#09151e;border:none;outline:none;padding:8px;}"
-                           "QListWidget::item{padding:12px 14px;margin:2px 0;border-radius:6px;color:#8da3b0;}"
-                           "QListWidget::item:selected{background:#213641;color:#e6c068;}"
-                           "QListWidget::item:hover{background:#172a35;}"
-                           "QScrollArea{border:none;background:#0c1a24;}"
-                           "QPlainTextEdit{background:#08121a;border:1px solid #25404f;border-radius:6px;padding:8px;}"
-                           "QComboBox,QSpinBox,QKeySequenceEdit{background:#132a36;border:1px solid #34505e;border-radius:5px;padding:6px;}"
-                           "QCheckBox{spacing:8px;padding:5px 0;}"
-                           "QScrollBar:vertical{background:#112631;width:8px;}"
-                           "QScrollBar::handle:vertical{background:#34505e;min-height:20px;border-radius:4px;}"
-                           "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}" % (TXT, FONT, GOLD))
+        bounds = self.screen().availableGeometry()
+        self.resize(min(1176, bounds.width() - 24), min(732, bounds.height() - 48))
+        self.setStyleSheet("""
+            QWidget {background:#0c1520;color:#edf3f9;font-family:'%s';font-size:13px;}
+            QLabel,QCheckBox {background:transparent;}
+            QFrame#controlRail,QFrame#previewRail {background:#0a111b;}
+            QFrame#controlRail {border-right:1px solid #2a4052;}
+            QFrame#previewRail {border-left:1px solid #2a4052;}
+            QFrame#settingsCard {background:#101e2b;border:1px solid #2a4052;border-radius:11px;}
+            QPushButton {background:#132432;border:1px solid #2a4052;border-radius:7px;padding:7px 12px;}
+            QPushButton:hover {background:#1b3140;border-color:#ba9559;}
+            QPushButton:focus,QComboBox:focus,QSpinBox:focus,QKeySequenceEdit:focus {border-color:#f1c574;}
+            QPushButton#primary,QPushButton:checked {background:#2b2419;color:#f1c574;border-color:#9e7742;font-weight:bold;}
+            QPushButton#tray {border:none;background:transparent;color:#a1b5c4;}
+            QPushButton:disabled {color:#718699;}
+            QListWidget {background:#0a111b;border:none;outline:none;}
+            QListWidget::item {padding:9px 10px;margin:2px 0;border:1px solid transparent;border-radius:7px;color:#b1c4d3;}
+            QListWidget::item:hover {background:#142432;}
+            QListWidget::item:selected {background:#2b2419;color:#f1c574;border-color:#6e5634;font-weight:bold;}
+            QScrollArea {border:none;}
+            QPlainTextEdit {background:#0a111b;border:1px solid #2a4052;border-radius:7px;padding:8px;}
+            QComboBox,QSpinBox,QKeySequenceEdit {background:#122231;border:1px solid #344c61;border-radius:6px;padding:5px 7px;}
+            QComboBox QAbstractItemView {background:#132432;selection-background-color:#2b2419;selection-color:#f1c574;}
+            QSlider::groove:horizontal {height:5px;background:#293e51;border-radius:2px;}
+            QSlider::sub-page:horizontal {background:#ac824d;border-radius:2px;}
+            QSlider::handle:horizontal {width:12px;margin:-5px 0;background:#f1c574;border:1px solid #f1c574;border-radius:6px;}
+            QSlider:focus::handle:horizontal {border-color:#ffffff;}
+            QCheckBox {spacing:8px;padding:3px 0;}
+            QScrollBar:vertical {background:#101e2b;width:8px;}
+            QScrollBar::handle:vertical {background:#38536a;min-height:20px;border-radius:4px;}
+            QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {height:0;}
+        """ % FONT)
         self._status = {}
+        self._inline_kind = None
+        self._preview_pixmap = None
         self.settings_window = self  # Existing controller callers now address this single window.
         self._build_settings(settings, hotkeys)
         self._home_values = dict(settings.v)
@@ -1433,6 +1486,103 @@ class ControlWindow(QWidget):
         self._refresh_home()
 
         self.navigation.setCurrentRow(0)
+
+    def _build_preview_rail(self, outer):
+        self.preview_rail = QFrame()
+        self.preview_rail.setObjectName("previewRail")
+        self.preview_rail.setFixedWidth(322)
+        layout = QVBoxLayout(self.preview_rail)
+        layout.setContentsMargins(16, 27, 14, 16)
+        layout.setSpacing(11)
+        header = QHBoxLayout()
+        header.addWidget(lab("推荐面板预览", 14, TXT, True), 1)
+        header.addWidget(lab("示例数据", 10, DIM))
+        layout.addLayout(header)
+        self.preview_caption = lab("", 12, DIM, wrap=True)
+        layout.addWidget(self.preview_caption)
+        self.preview_scroll = QScrollArea()
+        self.preview_scroll.setWidgetResizable(True)
+        self.preview_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        canvas = QWidget()
+        canvas.setStyleSheet("background:#0a111b;")
+        body = QVBoxLayout(canvas)
+        body.setContentsMargins(0, 0, 9, 0)
+        body.setAlignment(Qt.AlignTop)
+        self.preview_image = QLabel()
+        self.preview_image.setAlignment(Qt.AlignTop | Qt.AlignHCenter)
+        self.preview_image.setAccessibleName(display_text("推荐面板示例"))
+        body.addWidget(self.preview_image)
+        self.preview_scroll.setWidget(canvas)
+        layout.addWidget(self.preview_scroll, 1)
+        actions = QHBoxLayout()
+        self.preview_float = QPushButton(display_text("浮窗预览"))
+        self.preview_float.clicked.connect(lambda: self.float_preview_requested.emit(self._inline_kind))
+        actions.addWidget(self.preview_float)
+        self.preview_close = QPushButton(display_text("结束预览"))
+        self.preview_close.clicked.connect(self.preview_dismissed.emit)
+        actions.addWidget(self.preview_close)
+        layout.addLayout(actions)
+        outer.addWidget(self.preview_rail)
+        self.clear_inline_preview()
+        self.preview_rail.hide()
+
+    def can_inline_preview(self, kind):
+        return self.isVisible() and self.width() >= 1060 and self.PREVIEW_PAGES.get(kind) == self.stack.currentIndex()
+
+    def begin_inline_preview(self, kind):
+        self._inline_kind = kind
+        self.preview_caption.setText("正在准备预览数据…")
+        self.preview_scroll.show()
+        self.preview_float.show()
+        self.preview_close.show()
+
+    def clear_inline_preview(self):
+        self._inline_kind = None
+        self._preview_pixmap = None
+        self.preview_image.clear()
+        self.preview_scroll.hide()
+        self.preview_float.hide()
+        self.preview_close.hide()
+        tip = "点击「预览出装推荐」查看面板。" if self.stack.currentIndex() == 2 else "点击「预览三选一」或「预览四选一」查看面板。"
+        self.preview_caption.setText(tip)
+
+    def show_inline_preview(self, pixmap):
+        self._preview_pixmap = pixmap
+        self.preview_caption.setText("")
+        self._fit_inline_preview()
+
+    def _fit_inline_preview(self):
+        pixmap = self._preview_pixmap
+        if pixmap is not None:
+            cap = max(1, self.preview_scroll.viewport().width() - 10)
+            if pixmap.deviceIndependentSize().width() > cap:
+                dpr = pixmap.devicePixelRatio()
+                pixmap = pixmap.scaledToWidth(round(cap * dpr), Qt.SmoothTransformation)
+                pixmap.setDevicePixelRatio(dpr)
+            self.preview_image.setPixmap(pixmap)
+
+    def _sync_preview_rail(self):
+        show = self.width() >= 1060 and self.stack.currentIndex() in self.PREVIEW_PAGES.values()
+        self.preview_rail.setVisible(show)
+        if self._inline_kind and self.PREVIEW_PAGES.get(self._inline_kind) != self.stack.currentIndex():
+            self.preview_dismissed.emit()
+        elif self._inline_kind and not show:
+            self.float_preview_requested.emit(self._inline_kind)
+        if not self._inline_kind:
+            self.clear_inline_preview()
+        elif show:
+            QTimer.singleShot(0, self._fit_inline_preview)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "preview_rail"):
+            self._sync_preview_rail()
+
+    def sync_offer_zoom(self, scale):
+        for control in (self.offer_zoom, self.offer_zoom_slider):
+            blocked = control.blockSignals(True)
+            control.setValue(round(scale * 100))
+            control.blockSignals(blocked)
 
     def _build_home(self):
         home = QVBoxLayout(self.home_page)
@@ -1446,7 +1596,7 @@ class ControlWindow(QWidget):
 
         card = QFrame()
         card.setObjectName("homeStatus")
-        card.setStyleSheet("QFrame#homeStatus{background:#112631;border:1px solid #233d49;border-radius:10px;}"
+        card.setStyleSheet("QFrame#homeStatus{background:#101e2b;border:1px solid #2a4052;border-radius:11px;}"
                           "QFrame#homeStatus QLabel{background:transparent;border:none;}")
         status = QVBoxLayout(card)
         status.setContentsMargins(16, 14, 16, 14)
@@ -1468,7 +1618,7 @@ class ControlWindow(QWidget):
 
         guide = QFrame()
         guide.setObjectName("setupGuide")
-        guide.setStyleSheet("QFrame#setupGuide{background:#24291f;border:1px solid #6a5b36;border-radius:10px;}"
+        guide.setStyleSheet("QFrame#setupGuide{background:#2b2419;border:1px solid #6e5634;border-radius:11px;}"
                            "QFrame#setupGuide QLabel{background:transparent;border:none;}")
         guide_layout = QHBoxLayout(guide)
         guide_layout.setContentsMargins(16, 14, 16, 14)
@@ -1497,8 +1647,8 @@ class ControlWindow(QWidget):
             button.setMinimumHeight(90)
             button.setCursor(Qt.PointingHandCursor)
             button.setAccessibleName(display_text(title + "设置"))
-            button.setStyleSheet("QPushButton{background:#10232e;border:1px solid #29404d;border-radius:9px;padding:0;}"
-                                "QPushButton:hover{background:#182f3b;border-color:#a48b52;}")
+            button.setStyleSheet("QPushButton{background:#101e2b;border:1px solid #2a4052;border-radius:10px;padding:0;}"
+                                "QPushButton:hover{background:#172a3a;border-color:#ba9559;}")
             box = QVBoxLayout(button)
             box.setContentsMargins(14, 12, 14, 12)
             box.setSpacing(7)
@@ -1605,15 +1755,34 @@ class ControlWindow(QWidget):
         outer = QHBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
-        sidebar = QWidget()
-        sidebar.setFixedWidth(176)
-        sidebar.setStyleSheet("background:#09151e;")
+        sidebar = QFrame()
+        sidebar.setObjectName("controlRail")
+        sidebar.setFixedWidth(185)
         side = QVBoxLayout(sidebar)
-        side.setContentsMargins(8, 24, 8, 16)
-        side.addWidget(lab("Hex Helper", 17, GOLD, True))
-        side.addWidget(lab("海克斯大乱斗助手", 10, DIM))
+        side.setContentsMargins(13, 22, 13, 16)
+        side.setSpacing(10)
+        brand = QHBoxLayout()
+        brand.setSpacing(8)
+        badge = QLabel()
+        badge.setPixmap(make_icon().pixmap(34, 34))
+        brand.addWidget(badge)
+        identity = QVBoxLayout()
+        identity.setSpacing(2)
+        identity.addWidget(lab("Hex Helper", 16, TXT, True))
+        identity.addWidget(lab("海克斯大乱斗助手", 10, DIM))
+        brand.addLayout(identity, 1)
+        side.addLayout(brand)
+        side.addSpacing(9)
         self.navigation = QListWidget()
-        self.navigation.addItems([display_text(x) for x in ("首页", "选人参考", "出装推荐", "海克斯推荐", "赛后战报", "通用设置", "诊断与反馈", "关于")])
+        for glyph, title in zip("⌂♟◇✦▥⚙⊕ⓘ", ("首页", "选人参考", "出装推荐", "海克斯推荐", "赛后战报", "通用设置", "诊断与反馈", "关于")):
+            mark = QPixmap(18, 18)
+            mark.fill(Qt.transparent)
+            painter = QPainter(mark)
+            painter.setFont(QFont("Segoe UI Symbol", 10))
+            painter.setPen(QColor("#f1c574"))
+            painter.drawText(mark.rect(), Qt.AlignCenter, glyph)
+            painter.end()
+            self.navigation.addItem(QListWidgetItem(QIcon(mark), display_text(title)))
         side.addWidget(self.navigation, 1)
         side.addWidget(lab(webutil.VERSION_TITLE.removeprefix("Hex Helper "), 10, DIM))
         quit_button = QPushButton(display_text("退出程序"))
@@ -1644,14 +1813,67 @@ class ControlWindow(QWidget):
             scroll.setFrameShape(QFrame.NoFrame)
             content = QWidget()
             lay = QVBoxLayout(content)
-            lay.setContentsMargins(28, 26, 28, 24)
-            lay.setSpacing(14)
+            lay.setContentsMargins(24, 25, 24, 22)
+            lay.setSpacing(12)
             lay.setAlignment(Qt.AlignTop)
-            lay.addWidget(lab(title, 23, TXT, True))
+            lay.addWidget(lab(title, 27, TXT, True))
             lay.addWidget(lab(subtitle, 12, DIM, wrap=True))
             scroll.setWidget(content)
             self.stack.addWidget(scroll)
             self.page_layouts[title] = lay
+        self._build_preview_rail(outer)
+        self.stack.currentChanged.connect(self._sync_preview_rail)
+        current_group = {}
+
+        def content(page):
+            return current_group.get(page, self.page_layouts[page])
+
+        def group(page, title=None):
+            card = QFrame()
+            card.setObjectName("settingsCard")
+            lay = QVBoxLayout(card)
+            lay.setContentsMargins(15, 13, 15, 13)
+            lay.setSpacing(8)
+            if title:
+                lay.addWidget(lab(title, 14, GOLD, True))
+            self.page_layouts[page].addWidget(card)
+            current_group[page] = lay
+            return lay
+
+        def setting_row(lay, title, control):
+            row = QHBoxLayout()
+            label = lab(title, 12, TXT, wrap=True)
+            label.setBuddy(control)
+            control.setAccessibleName(display_text(title))
+            row.addWidget(label, 1)
+            row.addWidget(control)
+            lay.addLayout(row)
+
+        def zoom_row(lay, key, title):
+            row = QHBoxLayout()
+            row.addWidget(lab(title, 12, TXT, wrap=True), 1)
+            slider = QSlider(Qt.Horizontal)
+            slider.setRange(60, 180)
+            slider.setSingleStep(10)
+            slider.setPageStep(20)
+            slider.setFixedWidth(138)
+            slider.setAccessibleName(display_text(title))
+            slider.setTracking(False)
+            spin = QSpinBox()
+            spin.setRange(60, 180)
+            spin.setSuffix("%")
+            spin.setSingleStep(10)
+            spin.setAccessibleName(display_text(title + "百分比"))
+            spin.setValue(round(settings[key] * 100))
+            slider.setValue(spin.value())
+            slider.valueChanged.connect(spin.setValue)
+            spin.valueChanged.connect(slider.setValue)
+            spin.valueChanged.connect(lambda value: self.setting_changed.emit(key, value / 100))
+            row.addWidget(slider)
+            row.addWidget(spin)
+            lay.addLayout(row)
+            return spin, slider
+
         self.preview_buttons = {}
         def preview_row(page, entries):
             row = QHBoxLayout()
@@ -1660,30 +1882,29 @@ class ControlWindow(QWidget):
                 b.clicked.connect(lambda checked=False, k=key: self.preview_requested.emit(k))
                 row.addWidget(b)
                 self.preview_buttons.setdefault(key, b)
-            self.page_layouts[page].addLayout(row)
+            content(page).addLayout(row)
+        group("选人参考", "推荐显示")
         preview_row("选人参考", (("champ", "预览选人参考"),))
-        preview_row("出装推荐", (("shop", "预览出装推荐"),))
-        preview_row("海克斯推荐", (("offer3", "预览三选一"), ("offer4", "预览四选一"), ("overview", "预览强化速查")))
+        group("赛后战报", "战报显示")
         preview_row("赛后战报", (("report", "预览战报"),))
         self.option_checks = {}
         self.shortcut_editors = {}
         self.shortcut_messages = []
         self._saved_hotkeys = dict(hotkeys)
         def option(page, key, text):
-            check = QCheckBox(display_text(text))
+            check = SettingSwitch(display_text(text))
             check.setChecked(bool(settings[key]))
             check.toggled.connect(lambda value, k=key: self.setting_changed.emit(k, value))
-            self.page_layouts[page].addWidget(check)
+            setting_row(content(page), text, check)
             self.option_checks[key] = check
         def note(page, text):
-            self.page_layouts[page].addWidget(lab(text, 11, DIM, wrap=True))
+            content(page).addWidget(lab(text, 11, DIM, wrap=True))
         def button(page, text, callback):
             b = QPushButton(display_text(text))
             b.clicked.connect(callback)
-            self.page_layouts[page].addWidget(b)
+            content(page).addWidget(b)
         def shortcuts(page, entries):
-            lay = self.page_layouts[page]
-            lay.addWidget(section_title(Ctx0, "快捷键"))
+            lay = group(page, "快捷键")
             for key, title in entries:
                 row = QHBoxLayout()
                 row.addWidget(lab(title, 12, TXT), 1)
@@ -1704,7 +1925,7 @@ class ControlWindow(QWidget):
             lay.addLayout(row)
         option("选人参考", "show_champ_select", "显示选人参考")
         option("选人参考", "include_teammates", "同时显示队友英雄")
-        lay = self.page_layouts["选人参考"]
+        lay = content("选人参考")
         lay.addWidget(section_title(Ctx0, "推荐展开方式"))
         self.champ_expand_group = QButtonGroup(self)
         self.champ_expand_group.setExclusive(True)
@@ -1723,25 +1944,24 @@ class ControlWindow(QWidget):
         self.champ_all_button.clicked.connect(lambda: self.setting_changed.emit("champ_expand_mode", "all"))
         lay.addLayout(row)
         note("选人参考", "当前英雄固定置顶，其他英雄按强度排序。<br>一次仅展开一个：点击英雄查看推荐，展开其他英雄时自动收起上一个。<br>全部展开：直接显示所有英雄的装备和强化推荐，可滚动查看。")
+        lay = group("出装推荐", "面板显示")
         option("出装推荐", "show_shop_panel", "启用出装推荐")
-        lay = self.page_layouts["出装推荐"]
-        lay.addWidget(section_title(Ctx0, "显示版本"))
+        self.shop_zoom, self.shop_zoom_slider = zoom_row(lay, "shop_scale", "出装面板大小")
         self.shop_mode_combo = QComboBox()
         self.shop_mode_combo.addItem(display_text("简洁版"), "simple")
         self.shop_mode_combo.addItem(display_text("详细版"), "original")
         self.shop_mode_combo.setCurrentIndex(1 if settings["shop_display_mode"] == "original" else 0)
-        lay.addWidget(self.shop_mode_combo)
+        setting_row(lay, "显示版本", self.shop_mode_combo)
+        preview_row("出装推荐", (("shop", "预览出装推荐"),))
+        lay = group("出装推荐", "推荐内容")
         self.shop_mode_title = lab("", 13, GOLD, True)
         lay.addWidget(self.shop_mode_title)
-        row = QHBoxLayout()
-        row.addWidget(lab("推荐核心出装数量", 12, TXT), 1)
         self.shop_count_combo = QComboBox()
         self.shop_count_combo.addItem(display_text("3 套"), 3)
         self.shop_count_combo.addItem(display_text("1 套"), 1)
-        row.addWidget(self.shop_count_combo)
-        lay.addLayout(row)
-        self.shop_purchase_check = QCheckBox(display_text("显示购买状态（已拥有、可购买、金币与差价）"))
-        lay.addWidget(self.shop_purchase_check)
+        setting_row(lay, "推荐核心出装数量", self.shop_count_combo)
+        self.shop_purchase_check = SettingSwitch(display_text("显示购买状态"))
+        setting_row(lay, "显示购买状态（已拥有、可购买、金币与差价）", self.shop_purchase_check)
         note("出装推荐", "两种显示版本分别保存套数与购买状态。装备和金币由实际对局自动读取。")
         shop_preferences = {"shop_" + mode + "_" + key: settings["shop_" + mode + "_" + key]
                             for mode in ("simple", "original") for key in ("build_count", "purchase_status")}
@@ -1768,8 +1988,7 @@ class ControlWindow(QWidget):
         option("出装推荐", "import_item_set", "选人时将推荐配装导入客户端")
         preview_row("出装推荐", (("itemset", "预览配装导入内容"),))
         note("出装推荐", "导入仅更新 Hex Helper 创建的配装页。默认 Tab 会同时打开游戏记分板，可在下方更换显示键。")
-        lay = self.page_layouts["出装推荐"]
-        lay.addWidget(section_title(Ctx0, "快捷键触发方式"))
+        lay = group("出装推荐", "快捷键触发方式")
         row = QHBoxLayout()
         self.shop_trigger_group = QButtonGroup(self)
         self.shop_trigger_group.setExclusive(True)
@@ -1811,34 +2030,27 @@ class ControlWindow(QWidget):
         note("出装推荐", "点击面板右上角“解锁”后，面板持续显示，可拖动整个面板；再次锁定后恢复所选快捷键方式。"
                         "<br>P 或鼠标点金币打开游戏商店时，推荐会自动跟随商店；Esc 立即收起。")
         button("出装推荐", "重置出装面板位置", lambda: self.setting_changed.emit("equipment_position", None))
+        lay = group("海克斯推荐", "面板显示")
         option("海克斯推荐", "show_offer_panel", "显示强化推荐面板")
-        lay = self.page_layouts["海克斯推荐"]
-        lay.addWidget(section_title(Ctx0, "显示版本"))
+        self.offer_zoom, self.offer_zoom_slider = zoom_row(lay, "offer_scale", "推荐面板大小")
         self.offer_mode_combo = QComboBox()
         self.offer_mode_combo.addItem(display_text("简洁版"), "simple")
         self.offer_mode_combo.addItem(display_text("详细版"), "detailed")
         self.offer_mode_combo.setCurrentIndex(1 if settings["offer_display_mode"] == "detailed" else 0)
         self.offer_mode_combo.currentIndexChanged.connect(lambda index: self.setting_changed.emit("offer_display_mode", self.offer_mode_combo.itemData(index)))
-        lay.addWidget(self.offer_mode_combo)
+        setting_row(lay, "显示版本", self.offer_mode_combo)
         note("海克斯推荐", "简洁版使用分层卡片；详细版提供评分拆解和说明。")
+        lay = group("海克斯推荐", "搭配与说明")
         option("海克斯推荐", "aug_notes", "显示套路、联动与配套出装说明")
-        lay = self.page_layouts["海克斯推荐"]
-        for key, title, low, high, step, suffix in (("offer_scale", "推荐面板大小", 60, 180, 10, "%"), ("offer_panel_secs", "自动收起时间", 0, 180, 5, " 秒")):
-            row = QHBoxLayout()
-            row.addWidget(lab(title, 12, TXT), 1)
-            spin = QSpinBox()
-            spin.setRange(low, high)
-            spin.setSingleStep(step)
-            spin.setSuffix(suffix)
-            spin.setValue(round(settings[key] * 100) if key == "offer_scale" else int(settings[key]))
-            if key == "offer_scale":
-                self.offer_zoom = spin
-                spin.valueChanged.connect(lambda value: self.setting_changed.emit("offer_scale", value / 100))
-            else:
-                spin.setSpecialValueText(display_text("持续显示"))
-                spin.valueChanged.connect(lambda value: self.setting_changed.emit("offer_panel_secs", value))
-            row.addWidget(spin)
-            lay.addLayout(row)
+        offer_timeout = QSpinBox()
+        offer_timeout.setRange(0, 180)
+        offer_timeout.setSingleStep(5)
+        offer_timeout.setSuffix(display_text(" 秒"))
+        offer_timeout.setSpecialValueText(display_text("持续显示"))
+        offer_timeout.setValue(int(settings["offer_panel_secs"]))
+        offer_timeout.valueChanged.connect(lambda value: self.setting_changed.emit("offer_panel_secs", value))
+        setting_row(lay, "自动收起时间", offer_timeout)
+        preview_row("海克斯推荐", (("offer3", "预览三选一"), ("offer4", "预览四选一"), ("overview", "预览强化速查")))
         shortcuts("海克斯推荐", (("augment", "强化速查"), ("undo", "撤销上次强化记录")))
         note("海克斯推荐", "面板里的“已选”就是本次评分实际使用的强化。只保存点击确认过的记录，按对局 ID 和区服区分；"
                           "从未记录或已经撤销的强化无法找回。")
@@ -1851,10 +2063,10 @@ class ControlWindow(QWidget):
             os.makedirs(report_dir, exist_ok=True)
             QDesktopServices.openUrl(QUrl.fromLocalFile(report_dir))
         button("赛后战报", "打开战报文件夹", open_reports)
-        lay = self.page_layouts["通用设置"]
+        lay = group("通用设置", "面板显示")
         option("通用设置", "overlay_safe", "防闪烁模式（推荐开启）")
         note("通用设置", "开启：使用不透明背景，减少部分显卡和动态刷新率环境下的闪烁。<br>关闭：使用半透明背景。切换立即生效；若出现闪烁，请重新开启。")
-        lay.addWidget(section_title(Ctx0, "游戏区服"))
+        lay = group("通用设置", "游戏区服")
         row = QHBoxLayout()
         row.addWidget(lab("当前区服", 12, TXT), 1)
         self.region_combo = QComboBox()
@@ -1869,6 +2081,7 @@ class ControlWindow(QWidget):
         self.region_combo.currentIndexChanged.connect(
             lambda index: self.setting_changed.emit("region", self.region_combo.itemData(index)))
         button("通用设置", "保存并重启程序", lambda: self.restart_requested.emit())
+        lay = group("通用设置", "更新与操作")
         option("通用设置", "check_update", "启动时提示正式版更新")
         note("通用设置", "检查的是作者 steampunk boy 的正式版发布页；只显示提示链接，不会自动下载或安装。")
         button("通用设置", "面板换边", self.toggle_side.emit)
@@ -1880,7 +2093,7 @@ class ControlWindow(QWidget):
         lay.addLayout(row)
         shortcuts("通用设置", (("hide", "隐藏／显示全部面板"), ("bigger", "放大面板"), ("smaller", "缩小面板"), ("dock_left", "面板放左边"), ("dock_right", "面板放右边")))
         self.shortcut_message = self.shortcut_messages[0]
-        lay = self.page_layouts["诊断与反馈"]
+        lay = group("诊断与反馈", "连接状态")
         self.rows = {}
         for key, title in (("data", "数据"), ("client", "客户端"), ("game", "游戏"), ("shop", "出装显示"), ("ocr", "海克斯识别")):
             row = QHBoxLayout()
@@ -1890,7 +2103,7 @@ class ControlWindow(QWidget):
             row.addWidget(label, 1)
             lay.addLayout(row)
         button("诊断与反馈", "刷新推荐数据", self.refresh_data.emit)
-        lay.addWidget(section_title(Ctx0, "环境自检"))
+        lay = group("诊断与反馈", "环境自检")
         self.check_box = QVBoxLayout()
         self.check_box.addWidget(lab("正在自检…", 12, DIM))
         lay.addLayout(self.check_box)
@@ -1900,22 +2113,23 @@ class ControlWindow(QWidget):
             b.clicked.connect(callback)
             row.addWidget(b)
         lay.addLayout(row)
-        lay.addWidget(section_title(Ctx0, "运行日志"))
+        lay = group("诊断与反馈", "运行日志")
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(300)
         self.log.setMinimumHeight(150)
         lay.addWidget(self.log)
+        group("关于", "版本与许可")
         note("关于", webutil.VERSION_TITLE)
         note("关于", "作者：steampunk boy。感谢参与界面、打包和强化记录改进的贡献者。")
         about = lab("<a href='https://github.com/steampunkboy666/Hex-helper'>查看原项目 GitHub</a>", 12, GOLD)
         about.setOpenExternalLinks(True)
-        self.page_layouts["关于"].addWidget(about)
+        content("关于").addWidget(about)
         note("关于", "许可 CC BY-NC-ND 4.0：可署名后非商业性原样分享，未经作者书面授权不得发布或分发修改版。")
         self.update_lab = lab("", 12, GOLD, wrap=True)
         self.update_lab.setOpenExternalLinks(True)
         self.update_lab.hide()
-        self.page_layouts["关于"].addWidget(self.update_lab)
+        content("关于").addWidget(self.update_lab)
 
     def save_shortcuts(self):
         bindings, seen = {}, set()

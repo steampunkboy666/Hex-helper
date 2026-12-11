@@ -35,7 +35,8 @@ class OfferCompactLayoutTests(unittest.TestCase):
     def test_scales_and_chosen_are_visible_in_simple_and_detailed_modes(self):
         data, hid, ev = make_case()
         settings = config.Settings()
-        settings.v.update(ui_scale=1.0, offer_scale=1.0, region_chosen=True)
+        # 有足够侧边高度时，调大应同时增大面板和字号。
+        settings.v.update(ui_scale=1.0, offer_scale=1.0, region_chosen=True, panel_top=0.06, panel_bottom=0.86)
         panel = ui.SidePanel(ui.Ctx(data, ui.ImageLoader(config.CACHE_DIR), settings))
         rect = (0, 0, 2048, 1152)
         with patch.object(ui, "logical_game",
@@ -57,7 +58,7 @@ class OfferCompactLayoutTests(unittest.TestCase):
                 self.assertGreater(large_w, small_w, (mode, observed))
                 self.assertGreater(large_u, small_u, (mode, observed))
 
-    def test_detailed_offer_keeps_each_card_visible_after_enlarging(self):
+    def test_each_offer_mode_keeps_card_details_visible_after_enlarging(self):
         data, hid, ev = make_case()
         settings = config.Settings()
         settings.v.update(
@@ -82,22 +83,25 @@ class OfferCompactLayoutTests(unittest.TestCase):
                 screen = {"x": 0, "y": 0, "w": w, "h": h, "dpr": dpr, "avail": rect}
                 with patch.object(ui, "logical_game", return_value=(screen, rect)), \
                         patch("winfx.overlay_style"), patch("winfx.raise_topmost"):
-                    for count in (3, 4):
-                        for scale in (1.0, 1.1, 1.4, 1.8, 1.0):
-                            with self.subTest(rect=rect, scale=scale, options=count):
-                                settings.v["offer_scale"] = scale
-                                panel.show_offer(hid, dict(ev, options=options[:count]), rect)
-                                cards = [child for child in panel.frame.findChildren(ui.QFrame)
-                                         if child.objectName() == "opt"]
-                                self.assertEqual(len(cards), count)
-                                for card in cards:
-                                    labels = card.findChildren(QLabel)
-                                    text = "\n".join(label.text() for label in labels)
-                                    for marker in ("胜率", "单项", "组合选项", "适配", "联动说明", "测试装备", "后续选择"):
-                                        self.assertIn(marker, text)
-                                    for label in labels:
-                                        self.assertGreaterEqual(label.height(), label.heightForWidth(label.width()))
-                                self.assertLessEqual(panel.y() + panel.height(), round(h * settings["panel_bottom"]))
+                    for mode in ("simple", "detailed"):
+                        settings.v["offer_display_mode"] = mode
+                        score = "综合" if mode == "simple" else "单项"
+                        for count in (3, 4):
+                            for scale in (1.0, 1.1, 1.4, 1.8, 1.0):
+                                with self.subTest(mode=mode, rect=rect, scale=scale, options=count):
+                                    settings.v["offer_scale"] = scale
+                                    panel.show_offer(hid, dict(ev, options=options[:count]), rect)
+                                    cards = [child for child in panel.frame.findChildren(ui.QFrame)
+                                             if child.objectName() == "opt"]
+                                    self.assertEqual(len(cards), count)
+                                    for card in cards:
+                                        labels = card.findChildren(QLabel)
+                                        text = "\n".join(label.text() for label in labels)
+                                        for marker in ("胜率", score, "组合选项", "适配", "联动说明", "测试装备", "后续选择"):
+                                            self.assertIn(marker, text)
+                                        for label in labels:
+                                            self.assertGreaterEqual(label.height(), label.heightForWidth(label.width()))
+                                    self.assertLessEqual(panel.y() + panel.height(), round(h * settings["panel_bottom"]))
         finally:
             panel.dismiss()
 

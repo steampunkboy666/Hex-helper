@@ -40,6 +40,7 @@ class FeaturePreviews(QObject):
         self.kind=None
         self.loading=False
         self.error=None
+        self.embedded=False
         self.generation=0
         self.hid=None
         self.key_test=False
@@ -60,6 +61,8 @@ class FeaturePreviews(QObject):
         self.status=QLabel();self.status.setWordWrap(True);layout.addWidget(self.status)
         self.toolbar.resize(520,100)
         self.toolbar.closed.connect(self.stop)
+        helper.control.preview_dismissed.connect(self.stop)
+        helper.control.float_preview_requested.connect(self._float_preview)
         self.sheet=PreviewShell('预览 · 模拟数据')
         shell=QVBoxLayout(self.sheet)
         self.sheet_scroll=QScrollArea();self.sheet_scroll.setWidgetResizable(True);shell.addWidget(self.sheet_scroll)
@@ -71,7 +74,11 @@ class FeaturePreviews(QObject):
     def _blocked(self):
         return self.helper.live is not None or self.helper.phase in ('ChampSelect','InProgress')
 
-    def open(self,kind):
+    def _float_preview(self, kind):
+        if self.embedded and kind == self.kind:
+            self.open(kind, floating=True)
+
+    def open(self,kind,*,floating=False):
         if kind not in NAMES:raise ValueError(kind)
         if self._blocked():
             self.helper.log('请在对局外预览，当前继续显示实战推荐')
@@ -83,12 +90,18 @@ class FeaturePreviews(QObject):
         self.kind=kind;self.loading=True;self.error=None
         generation=self.generation
         self.hid=self.helper.data.hero_by_alias('Yone') or next(iter(self.helper.data.meta['summary']))
-        self.title.setText('预览 · '+NAMES[kind]+' · 模拟数据')
-        self.status.setText('正在准备预览数据…')
-        self.test_button.setVisible(kind=='shop')
-        self.toolbar.show();self.toolbar.raise_()
-        _,(l,t,w,h)=ui.logical_game(winfx.screen_rect())
-        self.toolbar.move(int(l+(w-self.toolbar.width())/2),int(t+16))
+        control = self.helper.control
+        self.embedded = not floating and control.can_inline_preview(kind)
+        if self.embedded:
+            self.panel.preview_sink = control.show_inline_preview
+            control.begin_inline_preview(kind)
+        else:
+            self.title.setText('预览 · '+NAMES[kind]+' · 模拟数据')
+            self.status.setText('正在准备预览数据…')
+            self.test_button.setVisible(kind=='shop')
+            self.toolbar.show();self.toolbar.raise_()
+            _,(l,t,w,h)=ui.logical_game(winfx.screen_rect())
+            self.toolbar.move(int(l+(w-self.toolbar.width())/2),int(t+16))
         hid = self.hid
         def prepare():
             try:
@@ -107,8 +120,7 @@ class FeaturePreviews(QObject):
         if self._blocked():self.stop();return
         self.loading=False;self.error=error
         if error:
-            self.status.setText('预览失败：'+error)
-            self.helper.log('预览失败：'+error)
+            self._report_error(error)
             return
         self.refresh()
         if self.kind=='champ':
@@ -118,8 +130,20 @@ class FeaturePreviews(QObject):
     def stop(self):
         self.generation+=1;self.kind=None;self.loading=False;self.error=None
         self.key_test=False;self.deadline=0;self.previous_down=False
+        if self.embedded:
+            self.helper.control.clear_inline_preview()
+        self.embedded=False
+        self.panel.preview_sink=None
         self.test_button.blockSignals(True);self.test_button.setChecked(False);self.test_button.blockSignals(False)
         self.panel.dismiss();self.champ.hide();self.sheet.hide();self.toolbar.hide()
+
+    def _report_error(self, error):
+        message = '预览失败：' + error
+        if self.embedded:
+            self.helper.control.preview_caption.setText(message)
+        else:
+            self.status.setText(message)
+        self.helper.log(message)
 
     def refresh(self,key=None):
         if not self.kind or self.loading or self.error:return
@@ -167,7 +191,8 @@ class FeaturePreviews(QObject):
                 self._show_sheet(page,'配装导入预览')
             self._update_status()
         except Exception as exc:
-            self.error=str(exc);self.status.setText('预览失败：'+str(exc));self.helper.log('预览失败：'+str(exc))
+            self.error=str(exc)
+            self._report_error(self.error)
 
     def _show_sheet(self,page,title):
         self.sheet.setWindowTitle(title);self.sheet_scroll.setWidget(page)

@@ -6,6 +6,10 @@ from PySide6.QtWidgets import QApplication,QLabel
 import ui,config,advisor
 from data_source import Data
 q=QApplication([]);s=config.Settings();s.v.update({k:v for k,v in config.DEFAULTS.items() if k.startswith('shop_')});w=ui.ControlWindow(s,s['hotkeys']);changes=[];w.setting_changed.connect(lambda k,v:changes.append((k,v)))
+w.shop_zoom.setValue(140)
+assert changes[-1] == ("shop_scale", 1.4)
+w.shop_zoom.setValue(60)
+assert changes[-1] == ("shop_scale", 0.6)
 w.shop_count_combo.setCurrentIndex(w.shop_count_combo.findData(1));w.shop_purchase_check.setChecked(True)
 w.shop_mode_combo.setCurrentIndex(1);assert w.shop_count_combo.currentData()==3
 w.shop_count_combo.setCurrentIndex(w.shop_count_combo.findData(1));w.shop_purchase_check.setChecked(False)

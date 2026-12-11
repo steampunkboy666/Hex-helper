@@ -33,6 +33,7 @@ DEFAULTS = {
     "equipment_position": None,  # Relative position within available game-window space
     "dock_side": "right",        # 对局内面板停靠在游戏画面的 left / right
     "offer_scale": 1.0,          # 强化推荐面板的独立缩放
+    "shop_scale": 1.0,           # 出装推荐面板的独立缩放
     "ui_scale": 1.0,             # 面板缩放
     "panel_opacity": 0.93,
     "overlay_safe": True,        # 防闪烁模式：面板不透明、不用“截屏排除”、三选一期间几乎不读屏幕

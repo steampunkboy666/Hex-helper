@@ -1509,9 +1509,7 @@ class Helper(QObject):
                 v = round(min(1.8, max(0.6, float(self.settings[key]) + (0.1 if "bigger" in edge else -0.1))), 2)
                 self.settings.set(key, v)
                 if offer_active:
-                    self.control.offer_zoom.blockSignals(True)
-                    self.control.offer_zoom.setValue(round(v * 100))
-                    self.control.offer_zoom.blockSignals(False)
+                    self.control.sync_offer_zoom(v)
                 msg = ("强化推荐大小" if offer_active else "面板大小") + " %d%%" % round(v * 100)
             else:
                 self.settings.set("dock_side", "left" if "dock_left" in edge else "right")
