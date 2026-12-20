@@ -59,7 +59,8 @@ def hero_arch(data, hid):
 def _hero_list(data, hid, rk):
     det = data.ensure_detail(hid, offline=True) if hid else None  # 只读已有数据，界面线程里绝不联网
     lst = ((det or {}).get("allAugmentsByRarity") or {}).get(rk) or []
-    return sorted(lst, key=lambda x: -x["q"])
+    # 概览/后续搭配优先从正常样本里挑；低样本仍保留在列表尾部，实际三/四选遇到时照常显示并标注。
+    return sorted(lst, key=lambda x: (bool(x.get("lowSample")), -x["q"]))
 
 
 def rate_augment(data, hid, aid):
@@ -72,11 +73,12 @@ def rate_augment(data, hid, aid):
     r = {"aid": str(aid), "name": a["name"], "rarity": a["rarity"], "rname": RARITY_NAMES[min(a["rarity"], 2)],
          "icon": a.get("icon"), "desc": a.get("desc", ""), "rules_desc": a.get("rules", a).get("desc", ""), "tags": aug_tags(a.get("rules", a)),
          "wr": None, "perf": None, "tier": None, "rank": None, "total": len(lst), "pick": None, "play": None,
-         "source": "none", "score": 0.45}
+         "source": "none", "score": 0.45, "low_sample": False}
     for i, e in enumerate(lst):
         if str(e["augmentId"]) == str(aid):
             r.update(wr=e["winRate"], perf=e.get("perf"), tier=e["tier"], rank=i + 1, pick=e["pickRate"],
-                     play=e["playCount"], source="hero", score=e["q"])
+                     play=e["playCount"], source="hero", score=e["q"],
+                     low_sample=bool(e.get("lowSample")))
             break
     if r["source"] == "hero" and r["play"] is not None:
         mean = sum(x["q"] for x in lst) / len(lst)
@@ -101,6 +103,8 @@ def combo_bonus(data, hid, cand, chosen):
     base = _hero_base(data, hid)
     best = (0.0, None)
     for t in data.trios(hid):
+        if t.get("lowSample"):
+            continue  # 1 场 100% 之类的组合只保留原始数据，不参与组合加分
         ids = set(t["ids"])
         if cand["aid"] not in ids or len(have - ids) > max(0, 4 - len(ids)):  # 已选里不属于该组合的太多：凑不成
             continue
@@ -111,7 +115,8 @@ def combo_bonus(data, hid, cand, chosen):
         if b > best[0]:
             others = [data.augment_name(a) for a in t["ids"] if a != cand["aid"]]
             best = (b, {"others": others, "have": [data.augment_name(a) for a in t["ids"] if a in have],
-                        "winRate": t["winRate"], "games": t["games"]})
+                        "winRate": t["winRate"], "games": t["games"],
+                        "lowSample": bool(t.get("lowSample"))})
     return best
 
 
@@ -239,13 +244,29 @@ def followups(data, hid, cand, chosen, arch, n=3):
     # 能与已选+候选凑成高胜率组合的强化优先（真实统计），其次按胜率与关键词联动
     trio_mates = {}
     for t in data.trios(hid):
+        if t.get("lowSample"):
+            continue
         ids = set(t["ids"])
         if cand["aid"] in ids and not (have - {cand["aid"]}) - ids:
             for a in ids - have:
                 trio_mates[a] = max(trio_mates.get(a, 0), t["winRate"])
+    normal_ids, low_ids = [], []
+    for r in nxt:
+        for e in _hero_list(data, hid, RARITY_KEYS[r])[:25]:
+            aid = str(e["augmentId"])
+            (low_ids if e.get("lowSample") else normal_ids).append(aid)
+    known_low = {str(e["augmentId"]) for rk in RARITY_KEYS
+                 for e in _hero_list(data, hid, rk) if e.get("lowSample")}
+    # 组合成员不限稀有度；强组合的成员优先，若本身是低样本则仍受下方“正常样本足够时不补低样本”约束。
+    for aid in trio_mates:
+        if aid in known_low:
+            low_ids.append(aid)
+        elif aid not in normal_ids and aid not in low_ids:
+            normal_ids.append(aid)
+    normal_ids = list(dict.fromkeys(normal_ids))
+    # 有足够正常候选时完全不用低样本；不足时才用低样本补齐并保留 low_sample 标记。
+    cands = normal_ids + ([] if len(normal_ids) >= n else list(dict.fromkeys(low_ids)))
     pool = []
-    cands = [str(e["augmentId"]) for r in nxt for e in _hero_list(data, hid, RARITY_KEYS[r])[:25]]
-    cands += [a for a in trio_mates if a not in cands]   # 组合成员不限稀有度
     for aid in cands:
         if aid in have:
             continue
@@ -333,5 +354,5 @@ def shop_model(data, hid, owned, gold, n_builds=3):
     for b in data.builds(hid, n_builds):
         items, total_left = _item_states(data, b["items"], owned, gold)
         out.append({"label": b.get("label", ""), "source": b.get("source"), "winRate": b.get("winRate", 0), "play": b.get("playCount"),
-                    "pick": b.get("pickRate"), "items": items, "left": total_left})
+                    "pick": b.get("pickRate"), "lowSample": b.get("lowSample"), "items": items, "left": total_left})
     return out

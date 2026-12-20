@@ -18,10 +18,34 @@ D_BASE = "http://www.douhunwiki.cn"
 HERO_LIST = "https://game.gtimg.cn/images/lol/act/img/js/heroList/hero_list.js"
 ITEMS_JS = "https://game.gtimg.cn/images/lol/act/img/js/items/items.js"
 RARITY_KEYS = ("silver", "gold", "prismatic")
+LOW_SAMPLE_GAMES = 20
 
 
 class NoData(Exception):
     """数据源正常，但它没有这个英雄的数据（样本不足/页面不存在）。不代表数据源故障。"""
+
+
+class NoBuilds(NoData):
+    """页面仍可访问，但当前版本/该英雄已经没有流派出装（不同于网络故障）。"""
+
+
+def patch_key(version):
+    """把赛季号版本文本归一化；26.24 与 16.24 是同一个游戏版本。"""
+    if version is None:
+        return None
+    text = str(version).strip()
+    match = re.fullmatch(r"(\d+)\.(\d+)(?:\.\d+)?", text)
+    if not match:
+        return text or None
+    major, minor = match.groups()
+    if major == "26":
+        major = "16"
+    return "%s.%s" % (major, minor)
+
+
+def versions_equal(left, right):
+    left, right = patch_key(left), patch_key(right)
+    return left is not None and left == right
 
 
 def _get_hero(url, **kw):
@@ -56,10 +80,26 @@ def official_items():
 def aramgg_summary():
     rows = json.loads(http_get(A_BASE + "/data/champions-stats.json", timeout=8, retries=1))
     rows = [r for r in rows if r.get("winRate") is not None]
-    rows.sort(key=lambda r: (int(r["tier"]), -r["winRate"], -(r.get("pickRate") or 0)))
-    summary = {str(r["championId"]): {"rank": i + 1, "tier": str(r["tier"]), "winRate": r["winRate"],
-                                       "pickRate": r.get("pickRate"), "games": r.get("numGames")}
-               for i, r in enumerate(rows)}
+    def games_of(row):
+        raw = row.get("numGames")
+        try:
+            return int(raw) if raw is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    def low(row):
+        games = games_of(row)
+        return games is not None and 0 < games < LOW_SAMPLE_GAMES
+
+    # 低样本英雄排在正常样本之后，避免 1 场 100% 的原始数据冲到榜首。
+    rows.sort(key=lambda r: (low(r), int(r["tier"]), -r["winRate"], -(r.get("pickRate") or 0)))
+    summary = {}
+    for i, r in enumerate(rows):
+        games = games_of(r)
+        summary[str(r["championId"])] = {
+            "rank": i + 1, "tier": str(r["tier"]), "winRate": r["winRate"],
+            "pickRate": r.get("pickRate"), "games": games,
+            "lowSample": low(r)}
     if not summary:
         raise ValueError("aramgg 英雄统计为空")
     return summary, str(rows[0].get("version")), max(r.get("date") or "" for r in rows)
@@ -118,20 +158,67 @@ def aramgg_trios(champ):
     for key, v in (champ.get("augment_trios") or {}).items():
         ids = [x for x in key.split(":") if x]
         if len(ids) >= 2 and v.get("win_rate"):
-            out.append({"ids": ids, "winRate": float(v["win_rate"]), "games": int(v.get("num_games") or 0)})
-    return sorted(out, key=lambda t: -t["winRate"])
+            games = int(v.get("num_games") or 0)
+            out.append({"ids": ids, "winRate": float(v["win_rate"]), "games": games,
+                        "lowSample": 0 < games < LOW_SAMPLE_GAMES})
+    # 低样本组合不因原始胜率高而排在正常组合前；原始胜率/场次原样保留。
+    return sorted(out, key=lambda t: (t["lowSample"], -t["winRate"], -t["games"]))
+
+
+def aramgg_items(champ, version):
+    """aramgg 英雄详情里的单件装备统计（champ['items']）→ 单件行列表。
+
+    每行只使用同一份 aramgg 数据里的胜率和场次，不与其他来源拼接；给出 version 时
+    只保留同一游戏版本的行（26.24 与 16.24 等价）。这里只拿单件，绝不把完整三件套
+    拆成或冒充成单件统计。
+    """
+    if not isinstance(champ, dict):
+        raise TypeError("champ 必须是 aramgg_champion() 解析后的 dict")
+    rows = champ.get("items") or {}
+    if not isinstance(rows, dict):
+        return []
+    expected = patch_key(version) if version is not None else None
+    out = []
+    for item_id, value in rows.items():
+        item_id = str(item_id)
+        if not item_id.isdigit() or not isinstance(value, dict):
+            continue
+        if expected is not None:
+            patch = value.get("game_patch")
+            if not patch or patch_key(patch) != expected:
+                continue
+        try:
+            games = int(value.get("num_games"))
+            win_rate = float(value.get("win_rate"))
+        except (TypeError, ValueError):
+            continue
+        if games <= 0:
+            continue
+        try:
+            pick_rate = float(value.get("pick_rate") or 0)
+        except (TypeError, ValueError):
+            pick_rate = 0.0
+        row = {"id": item_id, "pickRate": pick_rate, "games": games, "winRate": win_rate,
+               "lowSample": 0 < games < LOW_SAMPLE_GAMES, "date": value.get("date")}
+        try:
+            row["wins"] = int(value.get("num_win_games"))
+        except (TypeError, ValueError):
+            pass
+        out.append(row)
+    return out
 
 
 def aramgg_augments(hid, champ=None):
     """该英雄各强化统计 → [{aid, tier, rank, winRate, pickRate, games, date}]"""
-    augs = (champ or aramgg_champion(hid))["augments"]
+    augs = (champ if champ is not None else aramgg_champion(hid)).get("augments") or {}
     out = []
     for aid, v in augs.items():
         wr = v.get("win_rate")
+        games = int(v.get("num_games") or 0)
         out.append({"aid": str(aid), "tier": str(v.get("tier")), "rank": int(v["rank"]) if v.get("rank") else None,
                     "winRate": float(wr) if wr not in (None, "") else None,
-                    "pickRate": float(v.get("pick_rate") or 0), "games": int(v.get("num_games") or 0),
-                    "date": v.get("win_rate_date")})
+                    "pickRate": float(v.get("pick_rate") or 0), "games": games,
+                    "lowSample": 0 < games < LOW_SAMPLE_GAMES, "date": v.get("win_rate_date")})
     return out
 
 
@@ -142,7 +229,7 @@ def aramgg_builds(hid):
         raise ValueError("英雄页结构变化（找不到强化表）")  # 页面本身不对 → 视为数据源异常
     start = html.find("data-build-tabs")
     if start < 0:
-        raise NoData("该英雄样本不足，没有出装")
+        raise NoBuilds("该英雄/该版本没有流派出装")
     html = html[start:]
     tabs = []
     for m in re.finditer(r'<button[^>]*data-build-index="(\d+)"[^>]*>(.*?)</button>', html, re.S):
@@ -213,10 +300,12 @@ def opgg_items(key):
     """该英雄在海克斯大乱斗里的单件装备统计（op.gg），鞋子单独一组。
     → {"items": [{id, pickRate, games, winRate}], "boots": [...]}"""
     t = decode_rsc(_get_hero("%s/%s/items?hl=zh_CN" % (O_BASE, key), timeout=40))
-    conv = lambda rows: [{"id": ids[0], "pickRate": pr / 100, "games": play, "winRate": wr / 100}  # noqa: E731
+    conv = lambda rows: [{"id": ids[0], "pickRate": pr / 100, "games": play, "winRate": wr / 100,  # noqa: E731
+                          "lowSample": 0 < play < LOW_SAMPLE_GAMES}
                          for ids, pr, play, wr in rows if len(ids) == 1]
     items, boots = conv(_opgg_section(t, "装备")), conv(_opgg_section(t, "鞋子"))
-    cores = [{"ids": ids, "pickRate": pr / 100, "games": play, "winRate": wr / 100}
+    cores = [{"ids": ids, "pickRate": pr / 100, "games": play, "winRate": wr / 100,
+              "lowSample": 0 < play < LOW_SAMPLE_GAMES}
              for ids, pr, play, wr in _opgg_section(t, "核心装备") if len(ids) >= 3]  # op.gg 的核心三件套本身不含鞋
     if not items:
         raise NoData("op.gg 没有该英雄的装备统计")

@@ -1,0 +1,213 @@
+{
+  "note": "Subset of public haidoubang snapshot 16.24 for champion 876 (Lillia), captured for offline regression. Only sample-bearing fields are kept; names/icons are illustrative labels for the real ids.",
+  "meta": {
+    "queue": 2400,
+    "patch": "16.24",
+    "snapshotId": "fixture-876",
+    "minimumGames": 20
+  },
+  "championId": "876",
+  "detail": {
+    "groups": {
+      "kSilver": [],
+      "kGold": [
+        {
+          "id": "1092",
+          "name": "易损",
+          "pickRate": 0.0,
+          "games": 1,
+          "wins": 1,
+          "winRate": 0.5302,
+          "rawWinRate": 1.0,
+          "lowSample": true
+        },
+        {
+          "id": "2132",
+          "name": "强样本一",
+          "pickRate": 0.1963,
+          "games": 186661,
+          "wins": 101045,
+          "winRate": 0.5413,
+          "rawWinRate": 0.5413,
+          "lowSample": false
+        },
+        {
+          "id": "1373",
+          "name": "强样本二",
+          "pickRate": 0.1684,
+          "games": 160090,
+          "wins": 86167,
+          "winRate": 0.5382,
+          "rawWinRate": 0.5382,
+          "lowSample": false
+        },
+        {
+          "id": "3086",
+          "name": "强样本三",
+          "pickRate": 0.12,
+          "games": 120340,
+          "wins": 64165,
+          "winRate": 0.5333,
+          "rawWinRate": 0.5332,
+          "lowSample": false
+        },
+        {
+          "id": "1068",
+          "name": "强样本四",
+          "pickRate": 0.11,
+          "games": 118806,
+          "wins": 62349,
+          "winRate": 0.5248,
+          "rawWinRate": 0.5248,
+          "lowSample": false
+        },
+        {
+          "id": "1390",
+          "name": "强样本五",
+          "pickRate": 0.10,
+          "games": 105360,
+          "wins": 61490,
+          "winRate": 0.5839,
+          "rawWinRate": 0.5836,
+          "lowSample": false
+        },
+        {
+          "id": "1238",
+          "name": "强样本六",
+          "pickRate": 0.09,
+          "games": 92763,
+          "wins": 49010,
+          "winRate": 0.5286,
+          "rawWinRate": 0.5283,
+          "lowSample": false
+        }
+      ],
+      "kPrismatic": [
+        {
+          "id": "3018",
+          "name": "低样本棱彩",
+          "pickRate": 0.0,
+          "games": 1,
+          "wins": 1,
+          "winRate": 0.5265,
+          "rawWinRate": 1.0,
+          "lowSample": true
+        },
+        {
+          "id": "1045",
+          "name": "强样本棱彩",
+          "pickRate": 0.1875,
+          "games": 178304,
+          "wins": 99721,
+          "winRate": 0.5593,
+          "rawWinRate": 0.5593,
+          "lowSample": false
+        },
+        {
+          "id": "1030",
+          "name": "强样本棱彩二",
+          "pickRate": 0.1275,
+          "games": 121264,
+          "wins": 66578,
+          "winRate": 0.5489,
+          "rawWinRate": 0.549,
+          "lowSample": false
+        },
+        {
+          "id": "1004",
+          "name": "强样本棱彩三",
+          "pickRate": 0.08,
+          "games": 70833,
+          "wins": 40338,
+          "winRate": 0.5695,
+          "rawWinRate": 0.5692,
+          "lowSample": false
+        },
+        {
+          "id": "1195",
+          "name": "强样本棱彩四",
+          "pickRate": 0.07,
+          "games": 68573,
+          "wins": 37359,
+          "winRate": 0.5446,
+          "rawWinRate": 0.5448,
+          "lowSample": false
+        },
+        {
+          "id": "1388",
+          "name": "强样本棱彩五",
+          "pickRate": 0.06,
+          "games": 64784,
+          "wins": 36168,
+          "winRate": 0.5573,
+          "rawWinRate": 0.5583,
+          "lowSample": false
+        }
+      ],
+      "items": [
+        {
+          "id": "3184",
+          "name": "冷门装备",
+          "pickRate": 0.0,
+          "games": 1,
+          "wins": 0,
+          "winRate": 0.516,
+          "rawWinRate": 0.0,
+          "lowSample": true
+        },
+        {
+          "id": "6653",
+          "name": "强装备一",
+          "pickRate": 0.8696,
+          "games": 829702,
+          "wins": 441735,
+          "winRate": 0.5324,
+          "rawWinRate": 0.5324,
+          "lowSample": false
+        },
+        {
+          "id": "2503",
+          "name": "强装备二",
+          "pickRate": 0.8589,
+          "games": 807929,
+          "wins": 425000,
+          "winRate": 0.526,
+          "rawWinRate": 0.526,
+          "lowSample": false
+        },
+        {
+          "id": "3116",
+          "name": "强装备三",
+          "pickRate": 0.52,
+          "games": 500000,
+          "wins": 265000,
+          "winRate": 0.53,
+          "rawWinRate": 0.53,
+          "lowSample": false
+        }
+      ],
+      "boots": [
+        {
+          "id": "3008",
+          "name": "强鞋子",
+          "pickRate": 0.2995,
+          "games": 142262,
+          "wins": 78000,
+          "winRate": 0.549,
+          "rawWinRate": 0.549,
+          "lowSample": false
+        },
+        {
+          "id": "3020",
+          "name": "低样本鞋子",
+          "pickRate": 0.001,
+          "games": 1,
+          "wins": 1,
+          "winRate": 0.52,
+          "rawWinRate": 1.0,
+          "lowSample": true
+        }
+      ]
+    }
+  }
+}

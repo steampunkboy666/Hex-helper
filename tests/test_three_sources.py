@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PIL import Image
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLabel
 import advisor
 import config
 from data_source import Data
@@ -63,16 +63,32 @@ def verify(directory):
     options = [entry["aid"] for _, group in rows for entry in group][:4]
     assert len(options) >= 3
     ev = advisor.evaluate_offer(cn, hid, options, [])
-    rect = (0, 0, 2048, 1152)
-    with patch.object(ui, "logical_game", return_value=({"dpr": 1.25, "native": rect, "logical": rect}, rect)), \
-            patch.object(ui.SidePanel, "_present", lambda self: None):
-        def size(value):
-            settings.v["offer_scale"] = value
+    def measure(value, rect):
+        settings.v["offer_scale"] = value
+        panel._fit, panel._offer_compact = 1.0, False
+        screen = {"dpr": 1.25, "native": rect, "logical": rect}
+        with patch.object(ui, "logical_game", return_value=(screen, rect)), \
+                patch.object(ui.SidePanel, "_present", lambda self: None):
             panel.show_offer(hid, ev, rect)
-            return panel.frame.width(), panel.ctx.S(14)
-        small, large = size(.8), size(1.4)
-        assert large[0] > small[0] and large[1] > small[1], (small, large)
-        print("PASS 强化面板实际尺寸", small, large)
+        text = "\n".join(label.text() for label in panel.frame.findChildren(QLabel))
+        return panel.frame.width(), panel.ctx.S(14), panel._frame_height(), text
+
+    # 原分辨率下仍验证宽度随缩放增长，并确认内容未丢、排版高度仍在设定范围内。
+    rect = (0, 0, 2048, 1152)
+    small, large = measure(.8, rect), measure(1.4, rect)
+    assert large[0] > small[0], (small[:3], large[:3])
+    room = (settings["panel_bottom"] - settings["panel_top"]) * rect[3]
+    for width, font, height, text in (small, large):
+        assert height <= room + 1, (height, room)
+        assert "综合" in text
+        assert all(option["name"] in text for option in ev["options"])
+    print("PASS 原分辨率出装宽度增长与内容/高度适配", small[:3], large[:3])
+
+    # 高度受限时字号会为自适应让步；用足够大的窗口单独验证缩放后的字号确实增大。
+    roomy = (0, 0, 3840, 2160)
+    small, large = measure(.8, roomy), measure(1.4, roomy)
+    assert large[0] > small[0] and large[1] > small[1], (small[:3], large[:3])
+    print("PASS 强化面板实际尺寸", small[:2], large[:2])
     helper = SimpleNamespace(control=ctl, data=cn, settings=settings, phase="None",
                              ocr=SimpleNamespace(engine_label="系统 OCR", ready=True), last_checks=[])
     wizard = feedback.FeedbackDialog(helper, str)

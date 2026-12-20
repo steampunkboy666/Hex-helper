@@ -54,7 +54,8 @@ def pct(x, nd=1):
 
 def build_stats(b):
     """出装右侧说明：有场次显示场次，否则显示选取率。"""
-    tail = "%d 场" % b["playCount"] if b.get("playCount") else "选取率 %s" % pct(b.get("pickRate"))
+    mark = " · 低样本" if b.get("lowSample") else ""
+    tail = ("%d 场" % b["playCount"] if b.get("playCount") else "选取率 %s" % pct(b.get("pickRate"))) + mark
     return "胜率 %s" % pct(b.get("winRate")), tail
 
 
@@ -316,7 +317,8 @@ def build_row(ctx, items, info_html, icon=40, name_w=60, show_prices=True, info_
             rate = lab("%.1f%%" % (it["winRate"] * 100), S(11), GREEN if it["winRate"] >= .5 else RED,
                        True, align=Qt.AlignHCenter)
             rate.setObjectName("itemWinRate")
-            games = lab("%s 场" % format(it["games"], ','), S(9), DIM, align=Qt.AlignHCenter)
+            games = lab("%s 场%s" % (format(it["games"], ','), " · 低样本" if it.get("lowSample") else ""),
+                        S(9), YELLOW if it.get("lowSample") else DIM, align=Qt.AlignHCenter)
             games.setObjectName("itemGames")
             cl.addWidget(rate)
             cl.addWidget(games)
@@ -335,8 +337,10 @@ def build_row(ctx, items, info_html, icon=40, name_w=60, show_prices=True, info_
 
 def aug_line(ctx, rows):
     return "&nbsp;&nbsp;".join(
-        "%s <span style='color:%s'>%s</span>" % (esc(x["name"]), DIM, "%.0f%%" % (x["wr"] * 100) if x["wr"] is not None
-                                                 else tier_text(x["tier"])) for x in rows)
+        "%s <span style='color:%s'>%s</span>%s" % (
+            esc(x["name"]), DIM,
+            "%.0f%%" % (x["wr"] * 100) if x["wr"] is not None else tier_text(x["tier"]),
+            "（低样本）" if x.get("low_sample") else "") for x in rows)
 
 
 # ---------------------------------------------------------------- 选人阶段的英雄卡片
@@ -385,7 +389,12 @@ class HeroCard(QFrame):
         if not details_only:
             lay.addWidget(Banner(ctx, hero, summ, tag, best, d.meta["total"], S(330), S(72)))
             if summ and summ["winRate"] is not None:
-                games = " &nbsp; %.1f万场" % (summ["games"] / 1e4) if summ.get("games") else ""
+                if summ.get("games"):
+                    text = ("%.1f万场" % (summ["games"] / 1e4)) if summ["games"] >= 10000 \
+                        else ("%s 场" % format(summ["games"], ','))
+                    games = " &nbsp; " + text + (" · 低样本" if summ.get("lowSample") else "")
+                else:
+                    games = ""
                 lay.addWidget(lab("胜率 <b style='color:%s'>%.1f%%</b> &nbsp; 选取率 %s%s" % (
                     GREEN if summ["winRate"] >= 0.5 else RED, summ["winRate"] * 100, pct(summ.get("pickRate"), 2), games),
                     S(12), TXT))
@@ -405,7 +414,8 @@ class HeroCard(QFrame):
         if top:
             lay.addWidget(section_title(ctx, "胜率最高的 3 件装备（不含鞋子）"))
             lay.addWidget(build_row(ctx, [{"name": i["name"], "icon": i["icon"]} for i in top], "<br>".join(
-                "%.1f%% · %d场" % (i["winRate"] * 100, i["games"]) for i in top)))
+                "%.1f%% · %d场%s" % (i["winRate"] * 100, i["games"], " · 低样本" if i.get("lowSample") else "")
+                for i in top)))
         old_src = det.get("build_source") == "douhun"
         lay.addWidget(section_title(ctx, "核心三件套（不含鞋子）" + ("（旧数据：douhunwiki.cn）" if old_src else "")))
         for b in d.builds(hid, 2 if compact else 3):
@@ -473,7 +483,8 @@ class HeroRow(QFrame):
             row.setSpacing(S(2))
             for it in d.top_items(hid, 3):
                 pl = PixLabel(ctx, it["icon"], S(22), S(22), 4)
-                pl.setToolTip("%s 胜率 %.1f%%（%d 场）" % (it["name"], it["winRate"] * 100, it["games"]))
+                pl.setToolTip("%s 胜率 %.1f%%（%d 场%s）" % (
+                    it["name"], it["winRate"] * 100, it["games"], "，低样本" if it.get("lowSample") else ""))
                 row.addWidget(pl)
             row.addWidget(lab("除鞋胜率前三", S(9), DIM), 1)
             col.addLayout(row)
@@ -1048,8 +1059,9 @@ class SidePanel(QWidget):
                 lay.addWidget(section_title(ctx, "胜率最高的 3 件装备（不含鞋子）"))
                 items = prepare(top)
                 if original:
-                    info = "<br>".join("<span style='color:%s'>%s</span> %.1f%% · %d场" % (
-                        GREEN if i["winRate"] >= .5 else RED, esc(i["name"]), i["winRate"] * 100, i["games"]) for i in top)
+                    info = "<br>".join("<span style='color:%s'>%s</span> %.1f%% · %d场%s" % (
+                        GREEN if i["winRate"] >= .5 else RED, esc(i["name"]), i["winRate"] * 100, i["games"],
+                        " · 低样本" if i.get("lowSample") else "") for i in top)
                     lay.addWidget(build_row(ctx, items, info, icon=44, name_w=60, show_prices=purchase, info_width=128))
                 else:
                     lay.addWidget(build_row(ctx, items, "", icon=44, name_w=80, show_prices=purchase, item_stats=True))
@@ -1141,6 +1153,10 @@ class SidePanel(QWidget):
         outer.addLayout(metrics)
         if o.get("source") != "hero":
             outer.addWidget(lab("暂无该英雄统计 · 不参与推荐排序", S(10), DIM, wrap=True))
+        if o.get("low_sample"):
+            count = "仅 %s 场" % format(o["play"], ',') if o.get("play") is not None else "样本不足"
+            outer.addWidget(lab("<span style='color:%s'>低样本</span>（%s），保留原始统计但不优先推荐" % (YELLOW, count),
+                                S(10), DIM, wrap=True))
         if not compact:
             divider = QFrame()
             divider.setFrameShape(QFrame.HLine)
@@ -1160,6 +1176,8 @@ class SidePanel(QWidget):
             line("组合", ("已选 " + "、".join(esc(x) for x in ci["have"]) + "；" if ci["have"] else "") +
                  ("再拿 " + " ＋ ".join(esc(x) for x in need) if need else "已凑齐"), GOLD)
             line("统计", "完整组合胜率 <b>%.1f%%</b> · %d场" % (ci["winRate"] * 100, ci["games"]), GREEN)
+            if ci.get("lowSample"):
+                line("统计", "组合样本较少，保留原始数据但不优先推荐", YELLOW)
         if note:
             for text in note["links"]:
                 line("联动", esc(text))
@@ -1180,7 +1198,8 @@ class SidePanel(QWidget):
             line("适配", esc(o["fit_reason"]), fc)
         if o.get("follow") and compact:
             choices = ("<span style='color:%s'>%s%s</span>" % (
-                RARITY_COL[item["rarity"]], esc(item["name"]), "（组合）" if item.get("combo_mate") else ""
+                RARITY_COL[item["rarity"]], esc(item["name"]),
+                ("（组合）" if item.get("combo_mate") else "") + ("（低样本）" if item.get("low_sample") else "")
             ) for item in o["follow"])
             line("后续搭配", " · ".join(choices), DIM)
         elif o.get("follow"):
@@ -1195,7 +1214,8 @@ class SidePanel(QWidget):
                 cell.setContentsMargins(0, 0, 0, 0)
                 cell.setSpacing(S(4))
                 cell.addWidget(PixLabel(ctx, item.get("icon"), S(20), S(20), 4))
-                cell.addWidget(lab(esc(item["name"]) + (" · 组合" if item.get("combo_mate") else ""), S(10), RARITY_COL[item["rarity"]]))
+                cell.addWidget(lab(esc(item["name"]) + (" · 组合" if item.get("combo_mate") else "") +
+                                   (" · 低样本" if item.get("low_sample") else ""), S(10), RARITY_COL[item["rarity"]]))
                 width = chip.sizeHint().width()
                 if used and used + S(10) + width > chip_room:
                     follow.addStretch()

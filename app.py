@@ -39,6 +39,58 @@ logger = logging.getLogger("aram")
 # 已确认强化记录：按“对局 ID + 区服”保存，重启后仍在同一局才恢复。
 # 只保存点击确认过的卡片；三选一消失时靠猜测补记的候选不会写入。
 CHOSEN_PATH = os.path.join(config.DATA_DIR, "chosen.json")
+CN_PENDING_NAME = "罪恶快感·待确认"
+PENTAKILL_LEVEL = 18
+LEVEL_FAST_BURST = 25
+LEVEL_NORMAL_BURST = 6
+
+
+def level_up_burst(lvl, last_level, pentakill18_done):
+    """等级上升时的快速 OCR 窗口 (秒, 新的 pentakill18_done)。
+
+    3 级（开局）起每 4 级弹三选一，给 25 秒快速识别，其余升级给 6 秒。
+    18 级五杀乐队会多一次能力强化选择：只在首次实际从低一级升到 18 级时
+    额外给一次短时快速扫描；重启时已 18 级（last_level 为空）不触发。
+    """
+    if last_level is None or not lvl or lvl <= last_level:
+        return 0, pentakill18_done
+    secs = (LEVEL_FAST_BURST if lvl >= 3 and (lvl - 3) % 4 == 0
+            else LEVEL_NORMAL_BURST)
+    if lvl == PENTAKILL_LEVEL and not pentakill18_done:
+        pentakill18_done = True
+        secs = max(secs, LEVEL_FAST_BURST)
+    return secs, pentakill18_done
+
+
+def _is_pending_aid(aid):
+    return str(aid) == vision.CN_PENDING_AID
+
+
+def _offer_augment_name(data, aid):
+    if _is_pending_aid(aid):
+        return CN_PENDING_NAME
+    return data.augment_name(aid)
+
+
+class _OfferDataProxy:
+    """只在展示路径提供待确认占位项；不读写、也不污染原数据缓存。"""
+
+    def __init__(self, data):
+        self._data = data
+
+    def __getattr__(self, name):
+        return getattr(self._data, name)
+
+    def augment(self, aid):
+        if _is_pending_aid(aid):
+            return {"name": CN_PENDING_NAME, "rarity": 1, "icon": None,
+                    "desc": "", "enabled": True}
+        return self._data.augment(aid)
+
+    def augment_name(self, aid):
+        if _is_pending_aid(aid):
+            return CN_PENDING_NAME
+        return self._data.augment_name(aid)
 
 
 def load_chosen_record(path=None):
@@ -713,7 +765,8 @@ class Helper(QObject):
             if scene_game != self.game_no:
                 scene_game = self.game_no
                 scan_last, prev_thumb, cur, pend_key, pend_n, none_n = 0.0, None, None, None, 0, 0
-                burst_until, last_level, rescans, ref, ref_t = 0.0, None, [], None, 0.0
+                burst_until, last_level, pentakill18_done, rescans, ref, ref_t = (
+                    0.0, None, False, [], None, 0.0)
                 shop_prev, shop_due, close_due, open_frame = False, 0.0, 0.0, None
                 shop_probe_at = 0.0
                 gone_t, n_scan, measured_game, last_wide_scan = 0.0, 0, None, 0.0
@@ -786,10 +839,12 @@ class Helper(QObject):
             if snap is None:
                 continue
             lvl = snap.get("level")
-            if last_level is not None and lvl and lvl > last_level:
-                # 实测海克斯大乱斗在 3 级（开局）、7 级……弹三选一，之后每 4 级一次：只在这些等级加密识别 25 秒，
-                # 其他等级只加密 6 秒（万一规则改了也不会漏太久，平时 5 秒一次的识别仍会认出来）
-                burst_until = now + (25 if lvl >= 3 and (lvl - 3) % 4 == 0 else 6)
+            # 实测海克斯大乱斗在 3 级（开局）、7 级……弹三选一，之后每 4 级一次：只在这些等级加密识别 25 秒，
+            # 其他等级只加密 6 秒（万一规则改了也不会漏太久，平时 5 秒一次的识别仍会认出来）。
+            # 18 级五杀乐队会多一次能力强化选择：仅首次实际从低一级升到 18 级时额外快速扫描。
+            burst, pentakill18_done = level_up_burst(lvl, last_level, pentakill18_done)
+            if burst:
+                burst_until = now + burst
             last_level = lvl or last_level
             band = self.aug_crops(rect)[0][0]
             masks = [m for m in (self.side.phys_rect,) if m]
@@ -1209,7 +1264,7 @@ class Helper(QObject):
         if not gid:
             return False
         confirmed = getattr(self, "_chosen_confirmed", set())
-        ids = [a for a in self.chosen if a in confirmed]
+        ids = [a for a in self.chosen if a in confirmed and not _is_pending_aid(a)]
         with getattr(self, "_chosen_lock", threading.Lock()):
             ok = save_chosen_record(getattr(self, "runtime_region", self.settings["region"]), gid, ids)
         if ok:
@@ -1219,6 +1274,8 @@ class Helper(QObject):
         return ok
 
     def _mark_confirmed(self, aid):
+        if _is_pending_aid(aid):
+            return
         confirmed = getattr(self, "_chosen_confirmed", None)
         if confirmed is not None:
             confirmed.add(aid)
@@ -1270,7 +1327,7 @@ class Helper(QObject):
             if not self.offer:
                 snap = getattr(self, "live", None) or {}
                 self.log("识别到 %d 个海克斯选项：%s（%s级，%d:%02d）" % (
-                    len(hits), " / ".join(self.data.augment_name(h["aid"]) for h in hits), snap.get("level", "?"),
+                    len(hits), " / ".join(_offer_augment_name(self.data, h["aid"]) for h in hits), snap.get("level", "?"),
                     snap.get("time", 0) // 60, snap.get("time", 0) % 60))
                 g = self._gone
                 if g and frozenset(h["aid"] for h in hits) == g[0] and time.time() - g[1] < 180:
@@ -1279,14 +1336,14 @@ class Helper(QObject):
                         self.chosen.remove(g[2])
                         Helper._discard_confirmed(self, g[2])
                         Helper._persist_chosen(self)
-                        self.log("三选一重新展开，刚才只是收起：已撤销“%s”的选择记录" % self.data.augment_name(g[2]))
+                        self.log("三选一重新展开，刚才只是收起：已撤销“%s”的选择记录" % _offer_augment_name(self.data, g[2]))
                     self._gone = None
-                elif g and len(g) > 3 and g[3] and not (frozenset(h["aid"] for h in hits) & g[0])                         and time.time() - g[1] < 90 and g[3] not in self.chosen:
+                elif g and len(g) > 3 and g[3] and not _is_pending_aid(g[3]) and not (frozenset(h["aid"] for h in hits) & g[0])                         and time.time() - g[1] < 90 and g[3] not in self.chosen:
                     # 刚才判断为“收起”，但接着出现的是完全不同的一组：说明刚才其实选了。按最后点过的那张卡补记。
                     # 这仍是“消失时”的推断，只参与本局评分，不写入跨启动记录。
                     self.chosen.append(g[3])
                     self.log("三选一换成了新的一组，刚才其实是选择：补记“%s”（未点击确认，不写入跨启动记录）"
-                             % self.data.augment_name(g[3]))
+                             % _offer_augment_name(self.data, g[3]))
                     self._gone = None
                 self.offer_t0 = time.time()
                 self._offer_click = None
@@ -1354,10 +1411,13 @@ class Helper(QObject):
                 self.log("最后一次强化操作为%s，未记录选择" % ("刷新" if action["zone"] == "reroll" else "收起"))
                 return
             aid = action["aid"]
+            if _is_pending_aid(aid):
+                self.log("该选项识别为“%s”，尚未确认具体强化，未记录选择" % CN_PENDING_NAME)
+                return
             if aid not in self.chosen:
                 self.chosen.append(aid)
-                self.log("已记录选择：" + self.data.augment_name(aid))
-                self.toast.say("已记录选择：%s（可用撤销键撤销）" % self.data.augment_name(aid), rect, 3000)
+                self.log("已记录选择：" + _offer_augment_name(self.data, aid))
+                self.toast.say("已记录选择：%s（可用撤销键撤销）" % _offer_augment_name(self.data, aid), rect, 3000)
             Helper._mark_confirmed(self, aid)
             Helper._persist_chosen(self)
             return aid
@@ -1372,7 +1432,8 @@ class Helper(QObject):
             # 先记下“如果其实选了，选的是哪张”：下一次出现的是完全不同的一组时补记（见 on_offer）
             rel = (lcc[0] - rect[0]) / rect[2]
             cand = min(self.offer, key=lambda h: abs(h["cx"] - rel))
-            self._maybe = cand["aid"] if abs(cand["cx"] - rel) < 0.2 else None
+            self._maybe = (cand["aid"] if abs(cand["cx"] - rel) < 0.2 and not _is_pending_aid(cand["aid"])
+                           else None)
         if zone != "card":
             self.log({"hide": "点的是“收起”按钮：三选一只是收起了，未记录选择（展开后推荐会回来）",
                       "reroll": "点的是刷新按钮，未记录选择"}.get(zone, "最后一次点击不在卡片上，未记录选择"))
@@ -1380,10 +1441,13 @@ class Helper(QObject):
         rel = (lc[0] - rect[0]) / rect[2]
         pick = min(self.offer, key=lambda h: abs(h["cx"] - rel))
         if abs(pick["cx"] - rel) < 0.2:
+            if _is_pending_aid(pick["aid"]):
+                self.log("该选项识别为“%s”，尚未确认具体强化，未记录选择" % CN_PENDING_NAME)
+                return None
             if pick["aid"] not in self.chosen:
                 self.chosen.append(pick["aid"])
-                self.log("已记录选择：" + self.data.augment_name(pick["aid"]))
-                self.toast.say("已记录选择：%s（可用撤销键撤销）" % self.data.augment_name(pick["aid"]), rect, 3000)
+                self.log("已记录选择：" + _offer_augment_name(self.data, pick["aid"]))
+                self.toast.say("已记录选择：%s（可用撤销键撤销）" % _offer_augment_name(self.data, pick["aid"]), rect, 3000)
             Helper._mark_confirmed(self, pick["aid"])
             Helper._persist_chosen(self)
             return pick["aid"]
@@ -1441,7 +1505,9 @@ class Helper(QObject):
             sig = ("offer", hid, tuple(ids), tuple(self.chosen))
             if sig != self._sig:
                 self._sig = sig
-                self.side.show_offer(hid, advisor.evaluate_offer(self.data, hid, ids, self.chosen), rect)
+                data = (_OfferDataProxy(self.data)
+                        if any(_is_pending_aid(a) for a in ids + self.chosen) else self.data)
+                self.side.show_offer(hid, advisor.evaluate_offer(data, hid, ids, self.chosen), rect)
         elif self.overview_manual:
             sig = ("ov", hid)
             if sig != self._sig:
@@ -1489,7 +1555,7 @@ class Helper(QObject):
             gone = self.chosen.pop()
             Helper._discard_confirmed(self, gone)
             Helper._persist_chosen(self)
-            self.toast.say("已撤销：%s" % self.data.augment_name(gone), winfx.game_rect() or winfx.screen_rect(), 2500)
+            self.toast.say("已撤销：%s" % _offer_augment_name(self.data, gone), winfx.game_rect() or winfx.screen_rect(), 2500)
             self._sig = None
             self.refresh()
         if "manual" in edge and not self.chatting:

@@ -3,32 +3,71 @@ import json
 import re
 import threading
 import time
+import urllib.error
 from functools import lru_cache
 
 from webutil import http_get
 
 BASE = "https://haidoubang.com/snapshots"
 RARITIES = ("kSilver", "kGold", "kPrismatic")
+LOW_SAMPLE_GAMES = 20
 
 
 def read(url):
     return json.loads(http_get(url, timeout=8, retries=0))
 
 
-def snapshot(generation, patch, resource):
-    data = read(f"{BASE}/{generation}/{patch}/{resource}")
+def raw_rate(row):
+    raw = row.get("rawWinRate")
+    return raw if raw is not None else row.get("winRate")
+
+
+def low_sample(row):
+    if row.get("lowSample") is not None:
+        return bool(row["lowSample"])
+    try:
+        games = int(row.get("games"))
+    except (TypeError, ValueError):
+        return False
+    return 0 < games < LOW_SAMPLE_GAMES
+
+
+def checked_snapshot(data, generation, patch):
     meta = data["meta"]
     if (meta["queue"], meta["patch"], meta["snapshotId"]) != (2400, patch, generation):
         raise ValueError("海斗榜版本与快照不一致")
     return data
 
 
+def snapshot(generation, patch, resource):
+    data = read(f"{BASE}/{generation}/{patch}/{resource}")
+    return checked_snapshot(data, generation, patch)
+
+
+def board_snapshot(generation, patch):
+    """榜单优先走新路径；只有新路径明确 404 时才回退旧快照路径。"""
+    try:
+        data = read(f"{BASE}/{generation}/views/board-v1/{patch}/board.json")
+    except urllib.error.HTTPError as error:
+        if error.code != 404:
+            raise
+    else:
+        return checked_snapshot(data, generation, patch)
+    return snapshot(generation, patch, "board.json?hero-ranking=all-v2&role-display=coverage-v1")
+
+
 def rank_rows(rows, identity):
-    rows = sorted((r for r in rows if r["games"] > 0 and r.get("winRate") is not None),
-                  key=lambda r: (-r["winRate"], -r["games"], int(r[identity])))
+    # 海斗榜同时给出平滑后的 winRate 与原始 rawWinRate；排序/梯队只用平滑值，
+    # 低样本行排在正常样本之后，避免 1 场 100% 抢到榜首。原始值仍随行保留。
+    def rate(row):
+        value = row.get("winRate")
+        return value if value is not None else row.get("rawWinRate")
+
+    rows = sorted((r for r in rows if int(r.get("games") or 0) > 0 and rate(r) is not None),
+                  key=lambda r: (low_sample(r), -rate(r), -int(r.get("games") or 0), int(r[identity])))
     for i, row in enumerate(rows, 1):
         # 海斗榜按两百分点展示胜率区间；映射为助手已有的 0–5 档。
-        yield row, i, str(sum(row["winRate"] < edge for edge in (.56, .54, .52, .50, .48)))
+        yield row, i, str(sum(rate(row) < edge for edge in (.56, .54, .52, .50, .48)))
 
 
 class Haidou:
@@ -57,10 +96,11 @@ class Haidou:
 
     def summary(self):
         generation, patch = self.current()
-        board = snapshot(generation, patch, "board.json?hero-ranking=all-v2&role-display=coverage-v1")
+        board = board_snapshot(generation, patch)
         total = board["meta"]["appearances"]
         rows = {str(r["championId"]): {"rank": rank, "tier": tier, "games": r["games"],
-                                     "winRate": r["winRate"], "pickRate": r["games"] / total}
+                                     "winRate": raw_rate(r), "pickRate": r["games"] / total,
+                                     "lowSample": low_sample(r)}
                 for r, rank, tier in rank_rows(board["heroEntries"], "championId")}
         return rows, patch, board["meta"]["updatedAt"][:10]
 
@@ -75,14 +115,18 @@ class Haidou:
     def augments(self, hid, patch):
         groups = self._cohort(*self.current(patch), hid)
         return [{"aid": str(r["id"]), "tier": tier, "rank": rank,
-                 "winRate": r.get("rawWinRate", r["winRate"]), "pickRate": r["pickRate"],
-                 "playCount": r["games"], "perf": None}
+                 "winRate": raw_rate(r), "rawWinRate": r.get("rawWinRate"),
+                 "sampleWinRate": r.get("winRate"), "pickRate": r["pickRate"],
+                 "playCount": r["games"], "wins": r.get("wins"),
+                 "lowSample": low_sample(r), "perf": None}
                 for rarity in RARITIES for r, rank, tier in rank_rows(groups.get(rarity, []), "id")]
 
     def items(self, hid, patch):
         groups = self._cohort(*self.current(patch), hid)
         return {kind: [{"id": str(r["id"]), "pickRate": r["pickRate"], "games": r["games"],
-                        "winRate": r.get("rawWinRate", r["winRate"])}
+                        "winRate": raw_rate(r), "rawWinRate": r.get("rawWinRate"),
+                        "sampleWinRate": r.get("winRate"), "wins": r.get("wins"),
+                        "lowSample": low_sample(r)}
                        for r in groups.get(kind, []) if str(r["id"]).isdigit() and r["games"] > 0
                        and r.get("winRate") is not None]
                 for kind in ("items", "boots")}

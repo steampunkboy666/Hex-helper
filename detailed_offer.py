@@ -62,6 +62,10 @@ def _option(self, o, idx):
     else:
         stat = "梯队 <b style='color:%s'>%s</b> &nbsp; %s%s &nbsp;<span style='color:%s'>(op.gg 无胜率)</span>" % (tcol, tier_text(o['tier']), rank, ' &nbsp; 综合分 %.0f' % o['perf'] if o['perf'] else '', DIM)
     col.addWidget(lab(stat, S(12), TXT, wrap=True))
+    if o.get('low_sample'):
+        count = "仅 %s 场" % format(o['play'], ',') if o.get('play') is not None else "样本不足"
+        col.addWidget(lab("<span style='color:%s'>低样本</span>（%s），保留原始统计但不优先推荐" % (YELLOW, count),
+                          S(10), DIM, wrap=True))
     if o.get('final') is not None:
         parts = ['单项 %.1f' % (o['score'] * 100)]
         if o.get('combo'):
@@ -74,6 +78,8 @@ def _option(self, o, idx):
         have = '已选 %s，' % '+'.join((esc(x) for x in ci['have'])) if ci['have'] else ''
         need = [x for x in ci['others'] if x not in ci['have']]
         col.addWidget(lab("<span style='color:%s'>★ 组合</span> %s%s → 胜率 <b>%.1f%%</b>（%d 场）" % (GOLD, have, '再拿 ' + '+'.join((esc(x) for x in need)) if need else '已凑齐', ci['winRate'] * 100, ci['games']), S(11), TXT, wrap=True))
+        if ci.get('lowSample'):
+            col.addWidget(lab("<span style='color:%s'>组合样本较少，保留原始数据但不优先推荐</span>" % YELLOW, S(10), DIM, wrap=True))
     fc = {'高': GREEN, '中': GOLD, '一般': DIM}[o['fit']]
     note = o.get('note') if ctx.settings['aug_notes'] else None
     if note:
@@ -91,6 +97,8 @@ def _option(self, o, idx):
     else:
         col.addWidget(lab("适配 <b style='color:%s'>%s</b> <span style='color:%s'>%s</span>" % (fc, o['fit'], DIM, esc(o['fit_reason'])), S(11), TXT, wrap=True))
     if o['follow']:
-        col.addWidget(lab('后续可搭配：' + ' · '.join(("<span style='color:%s'>%s%s</span>" % (RARITY_COL[f['rarity']], esc(f['name']), '(组合)' if f.get('combo_mate') else '') for f in o['follow'])), S(11), DIM, wrap=True))
+        col.addWidget(lab('后续可搭配：' + ' · '.join(("<span style='color:%s'>%s%s%s</span>" % (
+            RARITY_COL[f['rarity']], esc(f['name']), '(组合)' if f.get('combo_mate') else '',
+            '(低样本)' if f.get('low_sample') else '') for f in o['follow'])), S(11), DIM, wrap=True))
     bl.addLayout(col, 1)
     return box

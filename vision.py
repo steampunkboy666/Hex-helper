@@ -4,6 +4,7 @@ import ctypes
 import difflib
 import os
 import queue
+import re
 import subprocess
 import threading
 import time
@@ -13,6 +14,10 @@ from itertools import combinations
 import numpy as np
 
 from data_source import norm
+
+CN_PENDING_AID = "cn-getexcited-pending"
+_CN_COLLISION_BASE = "罪恶快感"
+_KEEP_BANG_PUNCT = re.compile(r"[\s·:：?？。.,，、\-—_~～'\"“”‘’()（）\[\]【】《》]")
 
 _gdi = ctypes.WinDLL("gdi32", use_last_error=True)
 _usr = ctypes.WinDLL("user32", use_last_error=True)
@@ -376,6 +381,12 @@ def _close_name(data, text):
     t = norm(text)
     if len(t) < 2:
         return None
+    collision = _cn_collision(data)
+    if collision and collision["base"] in t:
+        longer = [nm for nm in names if len(nm) > len(collision["base"]) and nm in t]
+        if not longer:
+            aid, _ = _collision_title(collision, text)
+            return aid
     if t in names:
         return names[t]
     for nm in sorted(names, key=len, reverse=True):
@@ -395,7 +406,45 @@ def _close_name(data, text):
                 if sum(a == b for a, b in zip(nm, seg)) == seg_len - 1:
                     best.append(aid)
     best = list(dict.fromkeys(best))
+    if len(best) == 1 and collision and best[0] in (collision["plain"], collision["bang"]):
+        return collision["bang"] if _has_bang(text) else CN_PENDING_AID
     return best[0] if len(best) == 1 else None
+
+
+def _has_bang(text):
+    return any(ch in (text or "") for ch in "!！")
+
+
+def _keep_bang(text):
+    return _KEEP_BANG_PUNCT.sub("", text or "")
+
+
+def _cn_collision(data):
+    """国服目录同时含 1322「罪恶快感」与 3004「罪恶快感！」时，返回冲突信息。"""
+    if getattr(data, "region", None) != "CN":
+        return None
+    try:
+        plain = data.augment("1322") or {}
+        bang = data.augment("3004") or {}
+    except Exception:  # noqa: BLE001
+        return None
+    base = norm(_CN_COLLISION_BASE)
+    pname, bname = plain.get("name") or "", bang.get("name") or ""
+    if (norm(pname) == base and not _has_bang(pname)
+            and norm(bname) == base and _has_bang(bname)):
+        return {"base": base, "plain": "1322", "bang": "3004"}
+    return None
+
+
+def _collision_title(collision, text):
+    """标题文字里紧跟“罪恶快感”后的 !/！ 归 3004；没有叹号则保留待确认占位。"""
+    keep = _keep_bang(text)
+    pos = keep.find(collision["base"])
+    if pos >= 0:
+        end = pos + len(collision["base"])
+        if end < len(keep) and keep[end] in "!！":
+            return collision["bang"], True
+    return CN_PENDING_AID, False
 
 
 def _match_name(data, text):
@@ -406,6 +455,11 @@ def _match_name(data, text):
     t = norm(text)
     if len(t) < 2:
         return None, False
+    collision = _cn_collision(data)
+    if collision and collision["base"] in t:
+        longer = [nm for nm in names if len(nm) > len(collision["base"]) and nm in t]
+        if not longer:
+            return _collision_title(collision, text)
     aid = names.get(t)
     if aid is not None:
         return aid, True
@@ -596,14 +650,14 @@ def recover_missing(ocr, data, path, hits, W, H):
     return fix_taiwan_mage(data, sorted(full, key=lambda h: h["cx"]))
 
 
-def _char_cells(words):
+def _char_cells(words, keep_bang=False):
     """把一行 OCR 文字拆成每个字的横向格子 (char, x, y, w, h)。
 
     OCR 只给词框，所以按字数在词框内均分。这样同一行里的两张短标题（词框被合成一个）
     也能各自算出中心，而不是共用整行的一个中心。"""
     cells = []
     for wd in words:
-        text = norm(wd[0])
+        text = _keep_bang(wd[0]) if keep_bang else norm(wd[0])
         if not text:
             continue
         x, y = int(wd[1]), int(wd[2])
@@ -667,10 +721,15 @@ def find_augments(data, ocr_lines, W, H):
     返回按屏幕从左到右排列的 [{aid, cx, cy}]；不是三选一返回 []。"""
     names = data.augment_names()
     by_len = sorted(names, key=len, reverse=True)
+    collision = _cn_collision(data)
+    collision_ids = {collision["plain"], collision["bang"]} if collision else set()
     hits = []
     for words in ocr_lines:
-        cells = _char_cells(words)
-        line = "".join(c[0] for c in cells)
+        cells = _char_cells(words, keep_bang=bool(collision))
+        plain_idx = ([i for i, c in enumerate(cells) if c[0] not in "!！"]
+                     if collision else list(range(len(cells))))
+        plain_cells = [cells[i] for i in plain_idx]
+        line = "".join(c[0] for c in plain_cells)
         if len(line) < 2:
             continue
         used = [False] * len(line)
@@ -713,8 +772,21 @@ def find_augments(data, ocr_lines, W, H):
         found.extend(_match_short_runs(line, used, names))
         if not found and getattr(data, "region", None) == "TW" and line == "法師":
             found = [(0, 2, "tw-mage")]
+        resolved = []
         for pos, ln, aid in found:
-            part = cells[pos:pos + ln]
+            extra = ()
+            if collision and aid in collision_ids:
+                raw_end = plain_idx[pos + ln - 1]
+                k = raw_end + 1
+                bangs = []
+                while k < len(cells) and cells[k][0] in "!！":
+                    bangs.append(cells[k])
+                    k += 1
+                aid = collision["bang"] if bangs else CN_PENDING_AID
+                extra = tuple(bangs)
+            resolved.append((pos, ln, aid, extra))
+        for pos, ln, aid, extra in resolved:
+            part = plain_cells[pos:pos + ln] + list(extra)
             x0, y0 = min(c[1] for c in part), min(c[2] for c in part)
             x1, y1 = max(c[1] + c[3] for c in part), max(c[2] + c[4] for c in part)
             hits.append({"aid": aid, "cx": (x0 + x1) / 2 / W, "cy": (y0 + y1) / 2 / H})

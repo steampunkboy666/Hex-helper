@@ -13,6 +13,8 @@
 """
 import time
 
+from data_source import is_low_sample
+
 UID_PREFIX = "hexhelper-"
 
 
@@ -34,7 +36,8 @@ def _pool(data, hid):
 
 def _boots(data, hid, n=2):
     st = (data.detail_cached(hid) or {}).get("itemStats") or {}
-    ids = [str(b["id"]) for b in sorted(st.get("boots", []), key=lambda b: -(b.get("pickRate") or 0))]
+    ids = [str(b["id"]) for b in sorted((b for b in st.get("boots", []) if not is_low_sample(b)),
+                                        key=lambda b: -(b.get("pickRate") or 0))]
     if not ids:
         cnt = {}
         for g in (data.detail_cached(hid) or {}).get("itemBuilds", []):
@@ -64,9 +67,9 @@ def build_item_set(data, hid):
                 title = traditional(title)
             blocks.append({"type": title, "items": out, "hideIfSummonerSpell": "", "showIfSummonerSpell": ""})
 
-    top = [_iid(i) for i in data.top_items(hid, 8)]
+    top = [_iid(i) for i in data.top_items(hid, 8) if not i.get("lowSample")]
     pool = top + [i for i in _pool(data, hid) if i not in top]
-    builds = data.builds(hid, 3)      # 与按 P 出现的出装面板里“核心三件套”是同一份数据、同样的顺序
+    builds = [b for b in data.builds(hid, 3) if not b.get("lowSample")]  # 与按 P 出现的出装面板里“核心三件套”是同一份数据、同样的顺序
     for n, b in enumerate(builds or [{}], 1):
         core = [_iid(i) for i in b.get("items", [])]
         core += [i for i in pool if i not in core][:max(0, 3 - len(core))]
